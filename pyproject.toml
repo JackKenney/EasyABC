@@ -1,0 +1,13 @@
+[project]
+name = "easyabc"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = "==3.10.17"
+dependencies = [
+    "mido==1.3.3",
+    "packaging==26.0",
+    "pygame==2.6.1",
+    "pyparsing==3.3.2",
+    "wxpython==4.2.5",
+]
