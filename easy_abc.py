@@ -4927,11 +4927,11 @@ class MainFrame(wx.Frame):
                 else:
                     wx.MessageBox(_("There was a problem printing.\nPerhaps your current printer is not set correctly?"), _("Printing"), wx.OK)
 
-    def GetAbcToPlay(self):
+    def GetAbcToPlay(self, min_selected_notes=3):
         tune = self.GetSelectedTune()
         if tune:
             position, end_position = tune.offset_start, tune.offset_end
-            if end_position > position and len(self.selected_note_descs) > 2: ## and False:
+            if end_position > position and len(self.selected_note_descs) >= min_selected_notes: ## and False:
                 text = self.editor.GetTextRange(position, end_position)
                 notes = get_notes_from_abc(text)
                 num_header_lines, first_note_line_index = self.get_num_extra_header_lines(tune)
@@ -5007,7 +5007,7 @@ class MainFrame(wx.Frame):
         num_header_lines += 0  # due to some oddity in newer versions of abcm2ps
         return (num_header_lines, first_note_line_index)
 
-    def OnNoteSelectionChangedDesc(self, selected_note_indices, close_note_index=None, active_note_index=None):
+    def OnNoteSelectionChangedDesc(self, selected_note_indices, close_note_index=None, active_note_index=None, is_click=False):
         self.Raise()
 
         self.selected_note_indices = selected_note_indices
@@ -5088,6 +5088,10 @@ class MainFrame(wx.Frame):
             # if this was not actually a direct click on a note, but rather in between, then place the cursor just before the closest note
             if close_note_index is not None:
                 self.editor.SetSelectionEnd(self.editor.GetSelectionStart())
+
+        # a direct click on a note (or chord) also sounds it
+        if is_click and close_note_index is None and self.selected_note_descs:
+            wx.CallAfter(self.PlayNotePreview)
 
     def transpose_selected_note(self, amount):
         # TODO: finish this code
@@ -8461,6 +8465,44 @@ class MainFrame(wx.Frame):
         self.is_closed = True
         self.manager.UnInit()
         self.Destroy()
+
+    def PlayNotePreview(self):
+        ''' Plays the note (or chord) that was just clicked in the music pane.
+            Reuses the normal abc -> midi pipeline so that key signature, accidentals,
+            transposition and instrument are all taken into account.
+        '''
+        global execmessages
+        if self.mc is None or self.mc.is_playing or self.mc.is_paused:
+            return
+        if self.settings['midiplayer_path']:
+            return  # not worth starting an external midi player for a single note
+
+        try:
+            tune, abc = self.GetAbcToPlay(min_selected_notes=1)
+            if not tune or not abc.strip():
+                return
+
+            # the surrounding repeat markers are still in the tune, which would make
+            # abc2midi sound the one remaining note once per repetition
+            abc = abc.replace('|:', '').replace(':|', '').replace('::', '')
+
+            execmessages = u''
+            midi_file_name = os.path.abspath(os.path.join(self.cache_dir, 'note_preview.midi'))
+            midi_tune = AbcToMidi(abc, tune.header, self.cache_dir, self.settings, self.statusbar,
+                                  self.get_tempo_multiplier(), midi_file_name=midi_file_name,
+                                  add_follow_score_markers=False)
+            if midi_tune is None or not midi_tune.midi_file:
+                return
+            # deliberately not added to self.midi_tunes: that cache holds only one tune and
+            # would delete the .midi file of the tune we are editing. The preview always
+            # writes to the same file in the cache directory, which is cleaned up on exit.
+
+            self.played_notes_timeline = None
+            self.started_playing = False
+            self.do_load_media_file(midi_tune.midi_file)
+        except Exception:
+            # a click should never result in an error dialog; at worst it stays silent
+            execmessages += traceback.format_exc()
 
     def PlayMidi(self, remove_repeats=False):
         global execmessages # 1.3.6 [SS] 2014-11-11

@@ -120,7 +120,7 @@ class MusicScorePanel(wx.ScrolledWindow):
             if old_selection != page.selected_indices:
                 self.redraw()
             #if old_selection != self.renderer.selected_indices or note_index is not None:
-            self.OnNoteSelectionChangedDesc(page.selected_indices, close_note_index=close_note_index)
+            self.OnNoteSelectionChangedDesc(page.selected_indices, close_note_index=close_note_index, is_click=True)
 
     def OnLeftButtonUp(self, event):
         if self.HasCapture():
