@@ -1204,6 +1204,8 @@ def drum_intro(timesig):
         d = '%%MIDI drum dddd 77 76 77 76 110 50 60 50'
     elif n == 6:
         d = '%%MIDI drum dddddd 77 76 76 77 76 76 110 50 50 60 50 50'
+    elif n == 8:
+        d = '%%MIDI drum dddddddd 77 76 77 76 77 76 77 76 110 50 60 50 60 50 60 50'
     elif n == 9:
         d = '%%MIDI drum ddddddddd 77 76 76 77 76 76 77 76 76 110 50 50 60 50 50 60 50 50'
     else:
@@ -1399,8 +1401,13 @@ def process_abc_for_midi(abc_code, header, cache_dir, settings, tempo_multiplier
             extra_lines.append('%%MIDI gchordon')
             # 1.3.6 [SS] 2014-11-26
             gchord = settings.get('gchord')
+            timesig = grab_time_signature(abc_code)
+            is_8_4 = (timesig[0] == 8 and timesig[1] == 4)
             if gchord and gchord != 'default':
-                extra_lines.append('%%MIDI gchord '+ gchord)
+                pattern = gchord + gchord if is_8_4 else gchord
+                extra_lines.append('%%MIDI gchord '+ pattern)
+            elif is_8_4:
+                extra_lines.append('%%MIDI gchord fcfcfcfc')
 
         else:
             extra_lines.append('%%MIDI gchordoff')

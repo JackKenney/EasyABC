@@ -481,6 +481,7 @@ class MeterChangeAction(ValueChangeAction):
         CodeDescription('3/4', _('3/4')),
         CodeDescription('4/4', _('4/4')),
         CodeDescription('6/4', _('6/4')),
+        CodeDescription('8/4', _('8/4')),
         CodeDescription('6/8', _('6/8')),
         CodeDescription('9/8', _('9/8')),
         CodeDescription('12/8', _('12/8'))
