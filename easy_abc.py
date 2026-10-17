@@ -327,6 +327,10 @@ doremi_suffixes = 'oeiaoaioOEIAOAIOlLhH'
 execmessages = u''
 visible_abc_code = u''
 
+# how often (in milliseconds) the progress slider and the follow-score highlight are updated
+# during playback (the midi player itself may be serviced more often, see OnPlayTimer)
+gui_update_interval = 50
+
 line_end_re = re.compile('\r\n|\r|\n')
 tune_index_re = re.compile(r'^X:\s*(\d+)')
 
@@ -1310,6 +1314,40 @@ def AbcToMidi(abc_code, header, cache_dir, settings, statusbar, tempo_multiplier
     else:
         return None
 
+# 1.3.7 [JK] 2026-09-09 workaround for the barfly/stress model of abc2midi
+tune_header_field_re = re.compile(r'^[MLQ]:')
+def move_tune_header_fields_before_key(abc_code):
+    ''' Moves M:, L: and Q: fields that follow the K: field, but still precede the music,
+        into the tune header (in front of the K: field).
+
+        Such fields are legal there and abcm2ps honours them, but abc2midi sets up its
+        barfly stress model (-BF) at the end of the header. It would use the default 4/4
+        meter instead of the real one, resulting in wildly incorrect note durations.
+    '''
+    lines = text_to_lines(abc_code)
+
+    key_index = next((i for i, line in enumerate(lines) if line.startswith('K:')), None)
+    if key_index is None:
+        return abc_code
+
+    fields = []
+    for i in range(key_index+1, len(lines)):
+        line = lines[i].strip()
+        if not line or line.startswith('%'):
+            continue  # comments and directives may be interleaved with the fields
+        if not tune_header_field_re.match(line):
+            break     # the music (or any other field) starts here
+        fields.append(i)
+
+    if not fields:
+        return abc_code
+
+    moved = [lines[i] for i in fields]
+    for i in reversed(fields):
+        del lines[i]
+    lines[key_index:key_index] = moved
+    return os.linesep.join(lines)
+
 # 1.3.6.3 [JWDJ] 2015-04-21 split up AbcToMidi into 2 functions: preprocessing (process_abc_for_midi) and actual midi generation (abc_to_midi)
 def process_abc_for_midi(abc_code, header, cache_dir, settings, tempo_multiplier):
     ''' This function inserts extra lines in the abc tune controlling the assignment of musical instruments to the different voices
@@ -1319,6 +1357,9 @@ def process_abc_for_midi(abc_code, header, cache_dir, settings, tempo_multiplier
         examples see https://abcmidi.sourceforge.io/ and click link [I:MIDI=...].
     '''
     global execmessages
+
+    abc_code = move_tune_header_fields_before_key(abc_code)
+
     ####   set all the control flags which determine which %%MIDI commands are written
 
     play_chords = settings.get('play_chords')
@@ -4652,7 +4693,9 @@ class MainFrame(wx.Frame):
 
         self.play_timer = wx.Timer(self)
         self.Bind(wx.EVT_TIMER, self.OnPlayTimer, self.play_timer)
-        self.play_timer.Start(50)
+        self.play_timer_interval = gui_update_interval
+        self.last_play_gui_update = 0
+        self.play_timer.Start(self.play_timer_interval)
         self.music_update_thread.start()
         self.update_multi_tunes_menu_items()
 
@@ -5139,7 +5182,8 @@ class MainFrame(wx.Frame):
             evt.Skip()
 
     def play(self):
-        self.play_timer.Start(50)
+        self.play_timer_interval = gui_update_interval
+        self.play_timer.Start(self.play_timer_interval)
         if self.settings.get('follow_score', False) and self.current_page_index != 0:
             self.select_page(0)
         wx.CallAfter(self.mc.Play)
@@ -5313,6 +5357,11 @@ class MainFrame(wx.Frame):
         else:
             evt.Skip()
 
+    def set_play_timer_interval(self, interval):
+        if interval != self.play_timer_interval:
+            self.play_timer_interval = interval
+            self.play_timer.Start(interval)
+
     def OnPlayTimer(self, evt):
         if not self.is_closed:
             if self.mc.is_playing:
@@ -5326,6 +5375,18 @@ class MainFrame(wx.Frame):
                             self.mc.Seek(0)
                         else:
                             self.mc.is_play_started = False
+                    else:
+                        # The midi events are sent by IdlePlay, so wake up again as soon as
+                        # the next one is due instead of waiting for the whole gui interval.
+                        # Otherwise every note is sounded (and silenced) up to one interval
+                        # too late, which stretches notes that are shorter than the interval.
+                        self.set_play_timer_interval(max(1, min(gui_update_interval, int(delta * 1000))))
+
+                        # updating the gui at the midi event rate would be a waste of time
+                        now = time.time()
+                        if now - self.last_play_gui_update < gui_update_interval / 1000.0:
+                            return
+                        self.last_play_gui_update = now
                 
                 offset = self.mc.Tell()
                 if offset >= self.progress_slider.Max:
@@ -5341,6 +5402,7 @@ class MainFrame(wx.Frame):
                 self.progress_slider.SetValue(offset)
             elif self.started_playing and not self.mc.is_paused: #and self.uses_fluidsynth 
                 self.started_playing = False
+                self.set_play_timer_interval(gui_update_interval)
                 wx.CallLater(500, self.OnAfterStop)
 
     def FollowScore(self, offset, queue_number):

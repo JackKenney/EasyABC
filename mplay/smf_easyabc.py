@@ -552,6 +552,14 @@ class SMF:
             self.channel[channel]['name'] = instruments[info['instrument']]
             self.writemidi([0xc0 + channel, info['instrument']])
 
+    def ticks(self, seconds):
+        ''' converts a number of seconds into midi ticks '''
+        return seconds * self.division * 1000000 / self.tempo
+
+    def seconds(self, ticks):
+        ''' converts a number of midi ticks into seconds '''
+        return max(0.0, ticks * self.tempo / self.division / 1000000)
+
     def timing(self, at):
         if at >= self.midi_clock:
             self.writemidi([0xf8])
@@ -571,11 +579,13 @@ class SMF:
         for ev in self.ev[self.next:]:
             (at, message, byte1, byte2) = ev
             now = time() - self.elapsed_time
-            while at > now * self.division * 1000000 / self.tempo:
+            while at > self.ticks(now):
                 self.timing(at)
-                delta = (at - now * self.division * 1000000 / self.tempo) / \
-                    1000
-                delta = min(delta, 1.0 / (self.division / 24))
+                # time (in seconds) left until this event is due, but never
+                # more than one midi clock tick so that timing() keeps sending
+                # clocks at the proper rate
+                delta = min(self.seconds(at - self.ticks(now)),
+                            self.seconds(self.division / 24))
                 if wait:
                     sleep(delta)
                     now = time() - self.elapsed_time
