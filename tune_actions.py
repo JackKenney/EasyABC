@@ -2306,7 +2306,7 @@ class InsertFieldInHeaderAction(InsertValueAction):
         ValueDescription(r'%%', name_to_display_text['instruction']),
         ValueDescription('I:', name_to_display_text['instruction'], common=False),
         ValueDescription('O:', name_to_display_text['origin'], common=False),
-        ValueDescription('R:', name_to_display_text['rhythm'], common=False),
+        ValueDescription('R:', name_to_display_text['rhythm']),
         ValueDescription('r:', name_to_display_text['remark'], common=False),
         ValueDescription('U: T = !trill!', name_to_display_text['user defined'], common=False),
         ValueDescription('Z:', name_to_display_text['transcription'], common=False),
