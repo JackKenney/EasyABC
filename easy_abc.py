@@ -4864,7 +4864,7 @@ class MainFrame(wx.Frame):
 
         self.__current_page_index = value
         if self.cur_page_combo.GetSelection() != value:
-            if self.cur_page_combo.GetCount() > 0:  #[EPO] 2018-11-27 crashes in next statement if list empty
+            if 0 <= value < self.cur_page_combo.GetCount():  #[EPO] 2018-11-27 crashes in next statement if list empty
                 self.cur_page_combo.Select(value)
 
     @property
@@ -5055,7 +5055,8 @@ class MainFrame(wx.Frame):
 
         self.selected_note_indices = selected_note_indices
         self.selected_note_descs = [self.music_pane.current_page.notes[i] for i in selected_note_indices]
-        allow_multiline_selection = self.current_svg_tune.abc_tune.get_voice_count() <=1
+        svg_tune = self.current_svg_tune
+        allow_multiline_selection = not (svg_tune and svg_tune.abc_tune) or svg_tune.abc_tune.get_voice_count() <= 1
 
 
         self.editor.SetFocus()
@@ -8947,6 +8948,10 @@ class MainFrame(wx.Frame):
             if not (sel < self.cur_page_combo.GetCount()):
                 sel = 0
             self.current_page_index = sel
+            # Clear() can leave the native control pointing at a stale index, which on macOS
+            # trips a wxArrayString bounds assertion the next time the toolbar is painted
+            if self.cur_page_combo.GetCount() > 0:
+                self.cur_page_combo.SetSelection(sel)
 
             # hide page controls if there are less than 2 pages
             # 1.3.6.2 [JWdJ] 2015-02

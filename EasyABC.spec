@@ -13,6 +13,7 @@ datas = [
     ('img', 'img'),
     ('sound', 'sound'),
     ('locale', 'locale'),
+    ('docs', 'docs'),
     ('reference.txt', '.'),
     ('gpl-license.txt', '.'),
 ]
