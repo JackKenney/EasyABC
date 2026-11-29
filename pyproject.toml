@@ -11,3 +11,8 @@ dependencies = [
     "pyparsing==3.3.2",
     "wxpython==4.2.5",
 ]
+
+[dependency-groups]
+dev = [
+    "pyinstaller>=6.22.3",
+]

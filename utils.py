@@ -3,6 +3,9 @@ import os, os.path
 
 def get_application_path():
     if getattr(sys, 'frozen', False):
+        if hasattr(sys, '_MEIPASS'):
+            # PyInstaller: bundled data (img, locale, sound, bin) lives here
+            return sys._MEIPASS
         if sys.platform == "darwin":
             return os.path.dirname(sys.argv[0])
         else:
