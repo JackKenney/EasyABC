@@ -7978,6 +7978,15 @@ class MainFrame(wx.Frame):
         # 1.3.6.2 [JWdJ] 2015-02
         line, caret = editor.GetCurLine()
         is_inside_field = len(line)>=2 and line[1] == ':' and re.match(r'[A-Za-z\+]', line[0]) or line.startswith('%')
+
+        if not no_selection:
+            # when there is a selection and 's' is pressed it serves as a shortcut for slurring
+            if c == 's' and not is_inside_field:
+                c = '('
+            if c in self.WRAP_PAIRS:
+                self.wrap_selection(c, self.WRAP_PAIRS[c])
+                return
+
         if is_inside_field:
             evt.Skip()
             return
@@ -8013,10 +8022,6 @@ class MainFrame(wx.Frame):
                 else:
                     self.add_bar_if_needed()
 
-        # when there is a selection and 's' is pressed it serves as a shortcut for slurring
-        if p1 != p2 and c == 's':
-            c = '('
-
         if c == ':':
             # fill in unique tune index after typing X:
             evt.Skip()
@@ -8041,41 +8046,15 @@ class MainFrame(wx.Frame):
                 editor.SetSelection(p1+1, p1+1)
 
         elif c in '([{"':
-            start, end = {'(': '()', '[': '[]', '{': '{}', '"': '""'}[c]
+            # (selections are handled earlier by wrap_selection)
+            start, end = c, self.WRAP_PAIRS[c]
+            next_char = editor.GetTextRange(p1, p1+1)
 
-            # if this is a text or chord, then don't replace selection, but insert the new text/chord in front of the note(s) selected
-            if c == '"':
-                editor.SetSelection(p1, p1)
-                p2 = p1
-
-            first_char, last_char = editor.GetTextRange(p1-1, p1), editor.GetTextRange(p2, p2+1)
-            orig_p1 = p1
-
-            # if this is a triplet with a leading '(' then virtually move the selection start a bit to the left
-            if p1 != p2 and last_char == ')' and editor.GetTextRange(p1-3, p1) == '((3':
-                p1 -= 2
-                first_char = '('
-            if p1 != p2 and first_char == start and last_char == end and first_char != '"':
-                editor.BeginUndoAction()
-                editor.SetSelection(p2, p2+1)
-                editor.ReplaceSelection('')
-                editor.SetSelection(p1-1, p1)
-                editor.ReplaceSelection('')
-                editor.SetSelection(orig_p1-1, p2-1)
-                editor.EndUndoAction()
-            elif p1 != p2 and c != '[':
-                editor.BeginUndoAction()
-                # if this is a triplet, then start the slur just before '(3' instead of after.
-                if c == '(' and last_char == ' ' and editor.GetTextRange(p1-2, p1) == '(3':
-                    editor.InsertText(p1-2, start)
-                else:
-                    editor.InsertText(p1, start)
-                editor.InsertText(p2+1, end)
-                editor.SetSelection(p1+1, p2+1)
-                editor.EndUndoAction()
-            elif in_music_code and use_typing_assist and self.mni_TA_add_right.IsChecked():
+            if in_music_code and use_typing_assist and self.mni_TA_add_right.IsChecked():
                 if c == '"' and line.count('"') % 2 == 1 or \
-                        c != '"' and line.count(end) > line.count(start):
+                        c != '"' and line.count(end) > line.count(start) or \
+                        (next_char and not next_char.isspace()):
+                    # don't auto-close when typed directly in front of other text
                     evt.Skip()
                 else:
                     editor.ReplaceSelection(start + end)
@@ -8328,6 +8307,39 @@ class MainFrame(wx.Frame):
         if not post_space:
             skip_space_pos = self.editor.GetCurrentPos() + 1
             self.editor.SetSelection(skip_space_pos, skip_space_pos)
+
+    WRAP_PAIRS = {'(': ')', '[': ']', '{': '}', '"': '"', "'": "'"}
+
+    def wrap_selection(self, start, end):
+        # wrap the selected text in start/end, or unwrap it if it is already wrapped
+        editor = self.editor
+        p1, p2 = editor.GetSelection()
+        orig_p1 = p1
+        first_char, last_char = editor.GetTextRange(p1-1, p1), editor.GetTextRange(p2, p2+1)
+
+        # if this is a triplet with a leading '(' then virtually move the selection start a bit to the left
+        if start == '(' and last_char == ')' and editor.GetTextRange(p1-3, p1) == '((3':
+            p1 -= 2
+            first_char = '('
+
+        editor.BeginUndoAction()
+        try:
+            if first_char == start and last_char == end:
+                editor.SetSelection(p2, p2+1)
+                editor.ReplaceSelection('')
+                editor.SetSelection(p1-1, p1)
+                editor.ReplaceSelection('')
+                editor.SetSelection(orig_p1-1, p2-1)
+            else:
+                # if this is a triplet, then start the slur just before '(3' instead of after.
+                if start == '(' and last_char == ' ' and editor.GetTextRange(p1-2, p1) == '(3':
+                    editor.InsertText(p1-2, start)
+                else:
+                    editor.InsertText(p1, start)
+                editor.InsertText(p2+1, end)
+                editor.SetSelection(p1+1, p2+1)
+        finally:
+            editor.EndUndoAction()
 
     def AddTextWithUndo(self, text):
         self.editor.BeginUndoAction()
