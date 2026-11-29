@@ -7114,7 +7114,7 @@ class MainFrame(wx.Frame):
                 (wx.ID_EXIT, _("&Quit") + "\tCtrl+Q", _("Exit the application (prompt to save files)"), self.OnQuit)]),
             (_("&Edit")     , [
                 (_("&Undo") + "\tCtrl+Z", _("Undo the last action"), self.OnUndo),
-                (_("&Redo") + "\tCtrl+Y", _("Redo the last action"), self.OnRedo),
+                (_("&Redo") + ("\tShift+Ctrl+Z" if wx.Platform == "__WXMAC__" else "\tCtrl+Y"), _("Redo the last action"), self.OnRedo),
                 (),
                 (_("&Cut") + "\tCtrl+X", _("Cut the selection and put it on the clipboard"), self.OnCut),
                 (_("&Copy") + "\tCtrl+C", _("Copy the selection and put it on the clipboard"), self.OnCopy),
