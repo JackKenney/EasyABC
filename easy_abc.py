@@ -7980,8 +7980,17 @@ class MainFrame(wx.Frame):
                 return
 
         editor = self.editor
-        if editor.GetSelections() > 1:
-            # with multiple carets let Scintilla type at every caret
+        selection_count = editor.GetSelections()
+        if selection_count > 1:
+            has_text = any(editor.GetSelectionNStart(i) != editor.GetSelectionNEnd(i) for i in range(selection_count))
+            c = unichr(evt.GetUnicodeKey())
+            if has_text:
+                if c == 's' and not self._line_is_field(editor.GetCurLine()[0]):
+                    c = '('
+                if c in self.WRAP_PAIRS:
+                    self.wrap_multi_selection(c, self.WRAP_PAIRS[c])
+                    return
+            # otherwise let Scintilla type at every caret
             evt.Skip()
             return
 
@@ -7994,7 +8003,7 @@ class MainFrame(wx.Frame):
 
         # 1.3.6.2 [JWdJ] 2015-02
         line, caret = editor.GetCurLine()
-        is_inside_field = len(line)>=2 and line[1] == ':' and re.match(r'[A-Za-z\+]', line[0]) or line.startswith('%')
+        is_inside_field = self._line_is_field(line)
 
         if not no_selection:
             # when there is a selection and 's' is pressed it serves as a shortcut for slurring
@@ -8327,10 +8336,11 @@ class MainFrame(wx.Frame):
 
     WRAP_PAIRS = {'(': ')', '[': ']', '{': '}', '"': '"', "'": "'"}
 
-    def wrap_selection(self, start, end):
-        # wrap the selected text in start/end, or unwrap it if it is already wrapped
+    def _wrap_range(self, p1, p2, start, end):
+        # wrap the text p1..p2 in start/end, or unwrap it if it is already wrapped.
+        # Only uses InsertText/DeleteRange so other selections are preserved.
+        # Returns (new_p1, new_p2, length_delta)
         editor = self.editor
-        p1, p2 = editor.GetSelection()
         orig_p1 = p1
         first_char, last_char = editor.GetTextRange(p1-1, p1), editor.GetTextRange(p2, p2+1)
 
@@ -8339,24 +8349,66 @@ class MainFrame(wx.Frame):
             p1 -= 2
             first_char = '('
 
+        if first_char == start and last_char == end:
+            editor.DeleteRange(p2, 1)
+            editor.DeleteRange(p1-1, 1)
+            return orig_p1-1, p2-1, -2
+        else:
+            # if this is a triplet, then start the slur just before '(3' instead of after.
+            if start == '(' and last_char == ' ' and editor.GetTextRange(p1-2, p1) == '(3':
+                editor.InsertText(p1-2, start)
+            else:
+                editor.InsertText(p1, start)
+            editor.InsertText(p2+1, end)
+            return p1+1, p2+1, 2
+
+    def wrap_selection(self, start, end):
+        # wrap the selected text in start/end, or unwrap it if it is already wrapped
+        editor = self.editor
+        p1, p2 = editor.GetSelection()
         editor.BeginUndoAction()
         try:
-            if first_char == start and last_char == end:
-                editor.SetSelection(p2, p2+1)
-                editor.ReplaceSelection('')
-                editor.SetSelection(p1-1, p1)
-                editor.ReplaceSelection('')
-                editor.SetSelection(orig_p1-1, p2-1)
-            else:
-                # if this is a triplet, then start the slur just before '(3' instead of after.
-                if start == '(' and last_char == ' ' and editor.GetTextRange(p1-2, p1) == '(3':
-                    editor.InsertText(p1-2, start)
-                else:
-                    editor.InsertText(p1, start)
-                editor.InsertText(p2+1, end)
-                editor.SetSelection(p1+1, p2+1)
+            new_p1, new_p2, _ = self._wrap_range(p1, p2, start, end)
+            editor.SetSelection(new_p1, new_p2)
         finally:
             editor.EndUndoAction()
+
+    def wrap_multi_selection(self, start, end):
+        # wrap (or unwrap) every selection; empty carets get start+end with the caret in between
+        editor = self.editor
+        main = editor.GetMainSelection()
+        ranges = sorted(
+            (editor.GetSelectionNStart(i), editor.GetSelectionNEnd(i), i)
+            for i in range(editor.GetSelections()))
+        new_ranges = {}
+        offset = 0
+        editor.BeginUndoAction()
+        try:
+            for p1, p2, i in ranges:
+                p1 += offset
+                p2 += offset
+                if p1 == p2:
+                    editor.InsertText(p1, start + end)
+                    new_ranges[i] = (p1 + 1, p1 + 1)
+                    offset += 2
+                else:
+                    new_p1, new_p2, delta = self._wrap_range(p1, p2, start, end)
+                    new_ranges[i] = (new_p1, new_p2)
+                    offset += delta
+
+            order = [i for _, _, i in ranges]
+            first = order[0]
+            editor.SetSelection(*new_ranges[first])
+            for i in order[1:]:
+                a, c = new_ranges[i]
+                editor.AddSelection(c, a)
+            editor.SetMainSelection(order.index(main))
+        finally:
+            editor.EndUndoAction()
+
+    @staticmethod
+    def _line_is_field(line):
+        return bool(len(line) >= 2 and line[1] == ':' and re.match(r'[A-Za-z\+]', line[0]) or line.startswith('%'))
 
     def AddTextWithUndo(self, text):
         self.editor.BeginUndoAction()
@@ -9372,7 +9424,11 @@ class MainFrame(wx.Frame):
             
         # Text selection
         editor.SetSelBackground(True, wx.Colour(effective_colors['editor_selection_bg']))  
-        editor.SetSelForeground(True, wx.Colour(effective_colors['editor_selection_fg']))  
+        editor.SetSelForeground(True, wx.Colour(effective_colors['editor_selection_fg']))
+        # Make additional (multi-cursor) selections and carets as visible as the main one
+        editor.SetAdditionalSelBackground(wx.Colour(effective_colors['editor_selection_bg']))
+        editor.SetAdditionalSelForeground(wx.Colour(effective_colors['editor_selection_fg']))
+        editor.SetAdditionalCaretForeground(wx.Colour(effective_colors['editor_caret']))
 
         # Specific ABC rules
         set_style(self.styler.STYLE_DEFAULT, "fore:%s,face:%s,size:%d" % (effective_colors['style_default_color'], font, size))
