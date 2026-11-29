@@ -105,15 +105,20 @@ def log_unexpected_error(tb_text):
         global execmessages
         execmessages = (execmessages or '') + \
             "\n===== Unexpected error =====\n" + tb_text
+        # Surface the error in the Messages window without stealing focus from
+        # whatever the user is doing. An existing window (even if minimized or
+        # behind the main window) is just updated; a new one is shown in the
+        # background. Use Internals > Messages to bring it forward.
+        focused = wx.Window.FindFocus()
         win = wx.FindWindowByName('infoframe')
         if win is None:
             frame = MyInfoFrame()
             frame.ShowText(execmessages)
-            frame.Show()
+            frame.ShowWithoutActivating()
         else:
             win.ShowText(execmessages)
-            win.Iconize(False)
-            win.Raise()
+        if focused and wx.Window.FindFocus() is not focused:
+            focused.SetFocus()
     except Exception:
         pass
 
@@ -4666,6 +4671,13 @@ class MainFrame(wx.Frame):
         self.editor.Bind(wx.EVT_CHAR, self.OnCharEvent)
         self.editor.CmdKeyAssign(ord('+'), stc.STC_SCMOD_CTRL, stc.STC_CMD_ZOOMIN)
         self.editor.CmdKeyAssign(ord('-'), stc.STC_SCMOD_CTRL, stc.STC_CMD_ZOOMOUT)
+        # VSCode-style multi-cursor support
+        self.editor.SetMultipleSelection(True)
+        self.editor.SetAdditionalSelectionTyping(True)
+        self.editor.SetMultiPaste(stc.STC_MULTIPASTE_EACH)
+        self.editor.SetAdditionalCaretsBlink(True)
+        self._multi_caret_column = 0
+        self.editor.Bind(wx.EVT_LEFT_DOWN, self.OnEditorMouseDown)
         self.music_pane.Bind(wx.EVT_LEFT_DCLICK, self.OnMusicPaneDoubleClick)
         self.music_pane.Bind(wx.EVT_LEFT_DOWN, self.OnMusicPaneClick)
         self.music_pane.Bind(wx.EVT_RIGHT_DOWN, self.OnRightClickMusicPane)
@@ -7968,6 +7980,11 @@ class MainFrame(wx.Frame):
                 return
 
         editor = self.editor
+        if editor.GetSelections() > 1:
+            # with multiple carets let Scintilla type at every caret
+            evt.Skip()
+            return
+
         cur_pos = editor.GetCurrentPos()
         in_music_code = self.position_is_music_code(cur_pos)
 
@@ -8368,6 +8385,36 @@ class MainFrame(wx.Frame):
             return
 
         editor = self.editor
+        key_code = evt.GetKeyCode()
+
+        # VSCode-style: add caret on line above/below
+        if key_code in (wx.WXK_UP, wx.WXK_DOWN):
+            if wx.Platform == "__WXMAC__":
+                add_caret = evt.CmdDown() and evt.ShiftDown() and not evt.AltDown()
+            else:
+                add_caret = evt.ControlDown() and evt.AltDown() and not evt.ShiftDown()
+            if add_caret:
+                self.add_caret_vertical(-1 if key_code == wx.WXK_UP else 1)
+                return
+
+        # macOS-style deletes: Cmd+Backspace deletes to line start, Option+Backspace deletes a word
+        # (forward Delete does the same towards the right). Works with multiple carets.
+        if wx.Platform == "__WXMAC__" and key_code in (wx.WXK_BACK, wx.WXK_DELETE) and not evt.ShiftDown():
+            backwards = key_code == wx.WXK_BACK
+            cmd = None
+            if evt.CmdDown() and not evt.AltDown():
+                cmd = stc.STC_CMD_DELLINELEFT if backwards else stc.STC_CMD_DELLINERIGHT
+            elif evt.AltDown() and not evt.CmdDown():
+                cmd = stc.STC_CMD_DELWORDLEFT if backwards else stc.STC_CMD_DELWORDRIGHT
+            if cmd is not None:
+                editor.CmdKeyExecute(cmd)
+                return
+
+        if editor.GetSelections() > 1 and key_code in (wx.WXK_RETURN, wx.WXK_TAB):
+            # custom typing assist only acts on the main caret
+            evt.Skip()
+            return
+
         line, caret = editor.GetCurLine()
         in_music_code = self.position_is_music_code(editor.GetCurrentPos())
 
@@ -8396,15 +8443,50 @@ class MainFrame(wx.Frame):
         elif evt.GetUnicodeKey() == ord('L') and evt.CmdDown():
             self.ScrollMusicPaneToMatchEditor(select_closest_note=True, select_closest_page=self.mni_auto_refresh.IsChecked())
         elif evt.MetaDown() and evt.GetKeyCode() == wx.WXK_UP:
-            editor.GotoPos(0)
+            editor.CmdKeyExecute(stc.STC_CMD_DOCUMENTSTART)
         elif evt.MetaDown() and evt.GetKeyCode() == wx.WXK_DOWN:
-            editor.GotoPos(editor.GetLength())
+            editor.CmdKeyExecute(stc.STC_CMD_DOCUMENTEND)
         elif evt.MetaDown() and evt.GetKeyCode() == wx.WXK_LEFT:
-            editor.GotoPos(editor.PositionFromLine(editor.GetCurrentLine()))
+            editor.CmdKeyExecute(stc.STC_CMD_HOME)
         elif evt.MetaDown() and evt.GetKeyCode() == wx.WXK_RIGHT:
-            editor.GotoPos(editor.GetLineEndPosition(editor.GetCurrentLine()))
+            editor.CmdKeyExecute(stc.STC_CMD_LINEEND)
         else:
             evt.Skip()
+
+    def add_caret_vertical(self, direction):
+        """Add a caret on the line above (direction=-1) or below (direction=1) the outermost caret."""
+        editor = self.editor
+        count = editor.GetSelections()
+        carets = [editor.GetSelectionNCaret(i) for i in range(count)]
+        if count == 1:
+            self._multi_caret_column = editor.GetColumn(carets[0])
+        lines = [editor.LineFromPosition(p) for p in carets]
+        edge_line = min(lines) if direction < 0 else max(lines)
+        target_line = edge_line + direction
+        if target_line < 0 or target_line >= editor.GetLineCount():
+            return
+        pos = editor.FindColumn(target_line, self._multi_caret_column)
+        if pos in carets:
+            return
+        editor.AddSelection(pos, pos)
+        editor.EnsureCaretVisible()
+
+    def OnEditorMouseDown(self, evt):
+        # VSCode-style: Option/Alt + click adds (or removes) a caret
+        if evt.AltDown() and not evt.ShiftDown() and not evt.CmdDown():
+            editor = self.editor
+            pos = editor.PositionFromPoint(evt.GetPosition())
+            count = editor.GetSelections()
+            for i in range(count):
+                if editor.GetSelectionNCaret(i) == pos and editor.GetSelectionNAnchor(i) == pos:
+                    if count > 1:
+                        editor.DropSelectionN(i)
+                    break
+            else:
+                editor.AddSelection(pos, pos)
+            editor.SetFocus()
+            return
+        evt.Skip()
 
     def StartKeyboardInputMode(self):
         editor = self.editor
