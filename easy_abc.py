@@ -4677,6 +4677,10 @@ class MainFrame(wx.Frame):
         self.editor.SetMultiPaste(stc.STC_MULTIPASTE_EACH)
         self.editor.SetAdditionalCaretsBlink(True)
         self._multi_caret_column = 0
+        self._caret_history = []  # selection snapshots for Cmd/Ctrl+U (cursor undo)
+        self._occurrence_whole_word = False
+        self._occurrence_word_range = None
+        self.editor.SetRectangularSelectionModifier(stc.STC_KEYMOD_ALT)  # Alt/Option+Shift+drag = column select
         self.editor.Bind(wx.EVT_LEFT_DOWN, self.OnEditorMouseDown)
         self.music_pane.Bind(wx.EVT_LEFT_DCLICK, self.OnMusicPaneDoubleClick)
         self.music_pane.Bind(wx.EVT_LEFT_DOWN, self.OnMusicPaneClick)
@@ -8398,6 +8402,7 @@ class MainFrame(wx.Frame):
 
             order = [i for _, _, i in ranges]
             first = order[0]
+            editor.ClearSelections()  # wx SetSelection keeps additional selections
             editor.SetSelection(*new_ranges[first])
             for i in order[1:]:
                 a, c = new_ranges[i]
@@ -8439,15 +8444,8 @@ class MainFrame(wx.Frame):
         editor = self.editor
         key_code = evt.GetKeyCode()
 
-        # VSCode-style: add caret on line above/below
-        if key_code in (wx.WXK_UP, wx.WXK_DOWN):
-            if wx.Platform == "__WXMAC__":
-                add_caret = evt.CmdDown() and evt.ShiftDown() and not evt.AltDown()
-            else:
-                add_caret = evt.ControlDown() and evt.AltDown() and not evt.ShiftDown()
-            if add_caret:
-                self.add_caret_vertical(-1 if key_code == wx.WXK_UP else 1)
-                return
+        if self.handle_multi_cursor_key(evt):
+            return
 
         # macOS-style deletes: Cmd+Backspace deletes to line start, Option+Backspace deletes a word
         # (forward Delete does the same towards the right). Works with multiple carets.
@@ -8494,16 +8492,204 @@ class MainFrame(wx.Frame):
                 evt.Skip()
         elif evt.GetUnicodeKey() == ord('L') and evt.CmdDown():
             self.ScrollMusicPaneToMatchEditor(select_closest_note=True, select_closest_page=self.mni_auto_refresh.IsChecked())
-        elif evt.MetaDown() and evt.GetKeyCode() == wx.WXK_UP:
-            editor.CmdKeyExecute(stc.STC_CMD_DOCUMENTSTART)
-        elif evt.MetaDown() and evt.GetKeyCode() == wx.WXK_DOWN:
-            editor.CmdKeyExecute(stc.STC_CMD_DOCUMENTEND)
-        elif evt.MetaDown() and evt.GetKeyCode() == wx.WXK_LEFT:
-            editor.CmdKeyExecute(stc.STC_CMD_HOME)
-        elif evt.MetaDown() and evt.GetKeyCode() == wx.WXK_RIGHT:
-            editor.CmdKeyExecute(stc.STC_CMD_LINEEND)
         else:
             evt.Skip()
+
+    # VSCode default keymap for cursor/multi-cursor commands.
+    # Modifier masks come from evt.GetModifiers(); on macOS wx.MOD_CONTROL is Cmd and
+    # wx.MOD_RAW_CONTROL is the physical Ctrl key.
+    if wx.Platform == "__WXMAC__":
+        _ADD_CARET_MODS = wx.MOD_CONTROL | wx.MOD_ALT          # Cmd+Option+Up/Down
+    elif wx.Platform == "__WXMSW__":
+        _ADD_CARET_MODS = wx.MOD_CONTROL | wx.MOD_ALT          # Ctrl+Alt+Up/Down
+    else:
+        _ADD_CARET_MODS = wx.MOD_SHIFT | wx.MOD_ALT            # Shift+Alt+Up/Down (Linux)
+
+    _MAC_CMD_ARROW_COMMANDS = {
+        # key: (plain, with shift)
+        wx.WXK_UP: (stc.STC_CMD_DOCUMENTSTART, stc.STC_CMD_DOCUMENTSTARTEXTEND),
+        wx.WXK_DOWN: (stc.STC_CMD_DOCUMENTEND, stc.STC_CMD_DOCUMENTENDEXTEND),
+        wx.WXK_LEFT: (stc.STC_CMD_VCHOME, stc.STC_CMD_VCHOMEEXTEND),
+        wx.WXK_RIGHT: (stc.STC_CMD_LINEEND, stc.STC_CMD_LINEENDEXTEND),
+    }
+
+    _COLUMN_SELECT_COMMANDS = {
+        wx.WXK_UP: stc.STC_CMD_LINEUPRECTEXTEND,
+        wx.WXK_DOWN: stc.STC_CMD_LINEDOWNRECTEXTEND,
+        wx.WXK_LEFT: stc.STC_CMD_CHARLEFTRECTEXTEND,
+        wx.WXK_RIGHT: stc.STC_CMD_CHARRIGHTRECTEXTEND,
+    }
+
+    def handle_multi_cursor_key(self, evt):
+        """Handle VSCode-style cursor shortcuts. Returns True if the key was consumed."""
+        editor = self.editor
+        key_code = evt.GetKeyCode()
+        mods = evt.GetModifiers()
+        arrows = (wx.WXK_UP, wx.WXK_DOWN, wx.WXK_LEFT, wx.WXK_RIGHT)
+
+        if key_code in (wx.WXK_UP, wx.WXK_DOWN) and mods == self._ADD_CARET_MODS:
+            self.add_caret_vertical(-1 if key_code == wx.WXK_UP else 1)
+            return True
+
+        if key_code in arrows and mods == wx.MOD_CONTROL | wx.MOD_SHIFT | wx.MOD_ALT:
+            editor.CmdKeyExecute(self._COLUMN_SELECT_COMMANDS[key_code])
+            return True
+
+        if wx.Platform == "__WXMAC__" and key_code in arrows and mods in (wx.MOD_CONTROL, wx.MOD_CONTROL | wx.MOD_SHIFT):
+            plain, extend = self._MAC_CMD_ARROW_COMMANDS[key_code]
+            editor.CmdKeyExecute(extend if mods & wx.MOD_SHIFT else plain)
+            return True
+
+        if key_code == ord('D') and mods == wx.MOD_CONTROL:
+            self.add_next_occurrence()
+            return True
+        if key_code == ord('L') and mods == wx.MOD_CONTROL | wx.MOD_SHIFT:
+            self.select_all_occurrences()
+            return True
+        if key_code == ord('U') and mods == wx.MOD_CONTROL:
+            self.undo_last_caret()
+            return True
+        if key_code == ord('I') and mods == wx.MOD_ALT | wx.MOD_SHIFT:
+            self.carets_at_line_ends()
+            return True
+
+        if key_code == wx.WXK_ESCAPE and mods == wx.MOD_NONE and editor.GetSelections() > 1:
+            main = editor.GetMainSelection()
+            anchor, caret = editor.GetSelectionNAnchor(main), editor.GetSelectionNCaret(main)
+            editor.ClearSelections()
+            editor.SetSelection(anchor, caret)
+            return True
+
+        return False
+
+    def _get_selection_state(self):
+        editor = self.editor
+        ranges = [(editor.GetSelectionNAnchor(i), editor.GetSelectionNCaret(i)) for i in range(editor.GetSelections())]
+        return ranges, editor.GetMainSelection()
+
+    def _set_selection_state(self, ranges, main=None):
+        """ranges: list of (anchor, caret)."""
+        editor = self.editor
+        anchor, caret = ranges[0]
+        editor.ClearSelections()  # wx SetSelection keeps additional selections
+        editor.SetSelection(anchor, caret)
+        for anchor, caret in ranges[1:]:
+            editor.AddSelection(caret, anchor)
+        if main is not None and 0 <= main < len(ranges):
+            editor.SetMainSelection(main)
+        editor.EnsureCaretVisible()
+
+    def _push_caret_history(self):
+        self._caret_history.append(self._get_selection_state())
+        del self._caret_history[:-100]
+
+    def undo_last_caret(self):
+        """VSCode Cmd/Ctrl+U: undo the last cursor operation."""
+        editor = self.editor
+        if self._caret_history:
+            ranges, main = self._caret_history.pop()
+            self._set_selection_state(ranges, main)
+        elif editor.GetSelections() > 1:
+            editor.DropSelectionN(editor.GetSelections() - 1)
+
+    def _word_range_at(self, pos):
+        editor = self.editor
+        start = editor.WordStartPosition(pos, True)
+        end = editor.WordEndPosition(pos, True)
+        return start, end
+
+    def _find_occurrences(self, text, flags, start=0, end=None):
+        """Yield (start, end) of matches of text in [start, end)."""
+        editor = self.editor
+        if end is None:
+            end = editor.GetLength()
+        old_flags = editor.GetSearchFlags()
+        editor.SetSearchFlags(flags)
+        try:
+            while start <= end:
+                editor.SetTargetRange(start, end)
+                found = editor.SearchInTarget(text)
+                if found < 0:
+                    break
+                match_end = editor.GetTargetEnd()
+                yield found, match_end
+                start = match_end if match_end > found else found + 1
+        finally:
+            editor.SetSearchFlags(old_flags)
+
+    def add_next_occurrence(self):
+        """VSCode Cmd/Ctrl+D: select the word under the caret, or add the next match of the selection."""
+        editor = self.editor
+        count = editor.GetSelections()
+        main = editor.GetMainSelection()
+        sel_start, sel_end = editor.GetSelectionNStart(main), editor.GetSelectionNEnd(main)
+
+        if sel_start == sel_end:
+            if count > 1:
+                return
+            start, end = self._word_range_at(sel_start)
+            if start == end:
+                return
+            self._push_caret_history()
+            self._occurrence_word_range = (start, end)
+            editor.SetSelection(start, end)
+            return
+
+        if count == 1:
+            # match whole words only when the selection came from an empty caret via Cmd/Ctrl+D
+            self._occurrence_whole_word = self._occurrence_word_range == (sel_start, sel_end)
+        text = editor.GetTextRange(sel_start, sel_end)
+        flags = stc.STC_FIND_MATCHCASE | stc.STC_FIND_WHOLEWORD if self._occurrence_whole_word else 0
+
+        existing = set((editor.GetSelectionNStart(i), editor.GetSelectionNEnd(i)) for i in range(count))
+        search_from = editor.GetSelectionNEnd(count - 1)  # after the most recently added selection
+        candidates = list(self._find_occurrences(text, flags, search_from)) + \
+                     list(self._find_occurrences(text, flags, 0, search_from))
+        for match in candidates:
+            if match not in existing:
+                self._push_caret_history()
+                editor.AddSelection(match[1], match[0])
+                editor.ScrollRange(match[0], match[1])
+                return
+
+    def select_all_occurrences(self):
+        """VSCode Cmd/Ctrl+Shift+L: select every match of the selection (or of the word under the caret)."""
+        editor = self.editor
+        main = editor.GetMainSelection()
+        sel_start, sel_end = editor.GetSelectionNStart(main), editor.GetSelectionNEnd(main)
+        whole_word = False
+        if sel_start == sel_end:
+            sel_start, sel_end = self._word_range_at(sel_start)
+            if sel_start == sel_end:
+                return
+            whole_word = True
+        elif editor.GetSelections() > 1:
+            whole_word = self._occurrence_whole_word
+        text = editor.GetTextRange(sel_start, sel_end)
+        flags = stc.STC_FIND_MATCHCASE | stc.STC_FIND_WHOLEWORD if whole_word else 0
+        matches = list(self._find_occurrences(text, flags))
+        if not matches:
+            return
+        self._push_caret_history()
+        self._occurrence_whole_word = whole_word
+        main_index = next((i for i, m in enumerate(matches) if m[0] == sel_start), 0)
+        self._set_selection_state([(s, e) for s, e in matches], main_index)
+
+    def carets_at_line_ends(self):
+        """VSCode Option/Alt+Shift+I: put a caret at the end of every line touched by the selections."""
+        editor = self.editor
+        lines = set()
+        for i in range(editor.GetSelections()):
+            start, end = editor.GetSelectionNStart(i), editor.GetSelectionNEnd(i)
+            first, last = editor.LineFromPosition(start), editor.LineFromPosition(end)
+            if last > first and end == editor.PositionFromLine(last):
+                last -= 1  # selection ends at column 0: that line is not included
+            lines.update(range(first, last + 1))
+        if not lines:
+            return
+        self._push_caret_history()
+        positions = [editor.GetLineEndPosition(line) for line in sorted(lines)]
+        self._set_selection_state([(p, p) for p in positions], len(positions) - 1)
 
     def add_caret_vertical(self, direction):
         """Add a caret on the line above (direction=-1) or below (direction=1) the outermost caret."""
@@ -8520,6 +8706,7 @@ class MainFrame(wx.Frame):
         pos = editor.FindColumn(target_line, self._multi_caret_column)
         if pos in carets:
             return
+        self._push_caret_history()
         editor.AddSelection(pos, pos)
         editor.EnsureCaretVisible()
 
@@ -8529,6 +8716,7 @@ class MainFrame(wx.Frame):
             editor = self.editor
             pos = editor.PositionFromPoint(evt.GetPosition())
             count = editor.GetSelections()
+            self._push_caret_history()
             for i in range(count):
                 if editor.GetSelectionNCaret(i) == pos and editor.GetSelectionNAnchor(i) == pos:
                     if count > 1:
@@ -8608,6 +8796,8 @@ class MainFrame(wx.Frame):
 
     def OnChangeText(self, event):
         event.Skip()
+        self._caret_history = []  # positions are stale after an edit
+        self._occurrence_word_range = None
         if self.updating_text:
             return
         self.GrayUngray()
