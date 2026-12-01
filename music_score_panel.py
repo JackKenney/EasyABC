@@ -46,6 +46,8 @@ class MusicScorePanel(wx.ScrolledWindow):
         # self.redraw_counter = 0
         self.Bind(wx.EVT_SIZE, self.OnSize)
         self.Bind(wx.EVT_PAINT, self.OnPaint)
+        if hasattr(wx, 'EVT_DPI_CHANGED'):
+            self.Bind(wx.EVT_DPI_CHANGED, self.OnDPIChanged)
         self.highlighted_notes = None
         self.highlight_follow = False
         self.previous_selection = set()
@@ -161,7 +163,21 @@ class MusicScorePanel(wx.ScrolledWindow):
             #FAU 20250126: mouse_select_ongoing positionned to avoid the race with event of selection change in TextCtrl
             self.mouse_select_ongoing = False
 
+    def update_scale_factor(self):
+        # render at the display's native resolution (e.g. 2x on Retina) to avoid blurry music
+        if wx.Platform == "__WXMAC__" and hasattr(self, 'GetContentScaleFactor'):
+            return self.renderer.set_scale_factor(self.GetContentScaleFactor())
+        return False
+
+    def OnDPIChanged(self, evt):
+        if self.update_scale_factor() and self.current_page != self.renderer.empty_page:
+            self.redraw()
+        evt.Skip()
+
     def OnSize(self, evt):
+        if self.update_scale_factor() and self.current_page != self.renderer.empty_page:
+            self.renderer.update_buffer(self.current_page)
+            self.need_redraw = True
         w, h = self.GetClientSize()
         # 1.3.6.2 [JWdJ] 2015-02-14 prevent unneeded redraws
         if w != self.renderer.min_width or h != self.renderer.min_height:
@@ -220,6 +236,7 @@ class MusicScorePanel(wx.ScrolledWindow):
             self.SetVirtualSize((w, h)) # triggers redraw again
             self.note_paths = []
             self.need_redraw = True
+            self.update_scale_factor()
             self.renderer.update_buffer(page)
             # self.redraw_counter += 1
             # print 'need_redraw %d' % self.redraw_counter

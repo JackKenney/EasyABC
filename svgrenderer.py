@@ -31,6 +31,7 @@ import traceback
 from datetime import datetime
 from wxhelper import wx_colour, wx_bitmap
 import sys
+WX4 = wx.version().startswith("4")
 import easyabc_colors
 
 WX4 = wx.version().startswith('4')
@@ -340,6 +341,8 @@ class SvgRenderer(object):
         self.min_height = 1
         self.empty_page = SvgPage(self, None)
         self.buffer = None
+        # ratio of physical pixels to logical pixels (2.0 on Retina displays)
+        self.scale_factor = 1.0
         # 1.3.6.2 [JWdJ] 2015-02-12 Added voicecolor
         self.highlight_color = easyabc_colors.get_effective_color(settings, 'note_highlight_color')
         self.highlight_follow_color = easyabc_colors.get_effective_color(settings, 'note_highlight_follow_color')
@@ -374,29 +377,52 @@ class SvgRenderer(object):
             self.buffer = None
         self.default_transform = None
 
+    def buffer_logical_size(self):
+        b = self.buffer
+        if b is None:
+            return 0, 0
+        if WX4 and hasattr(b, 'GetLogicalWidth'):
+            return int(round(b.GetLogicalWidth())), int(round(b.GetLogicalHeight()))
+        return b.GetWidth(), b.GetHeight()
+
+    def set_scale_factor(self, scale_factor):
+        scale_factor = scale_factor or 1.0
+        if scale_factor != self.scale_factor:
+            self.scale_factor = scale_factor
+            if self.buffer:
+                self.buffer.Destroy()
+                self.buffer = None
+            return True
+        return False
+
     def update_buffer(self, page):
         width, height = max(self.min_width, page.svg_width * self.zoom), \
                         max(self.min_height, page.svg_height * self.zoom + 100)
         width, height = int(width), int(height)
-        #if self.buffer:
-        #    print (self.buffer.GetWidth(), self.buffer.GetHeight()), '->'
-        #print (width, height), '->'
+        buffer_width, buffer_height = self.buffer_logical_size()
         if self.buffer:
             # if size has decreased by less than 250 pixels, then don't change size
-            if 0 <= self.buffer.GetWidth() - width < 250:
-                width = self.buffer.GetWidth()
-            if 0 <= self.buffer.GetHeight() - height < 250:
-                height = self.buffer.GetHeight()
+            if 0 <= buffer_width - width < 250:
+                width = buffer_width
+            if 0 <= buffer_height - height < 250:
+                height = buffer_height
             # if size has increased, then resize and add some extra pixels so that we won't
             # have to resize quickly again if the note image grows just slightly
-            if self.buffer.GetWidth() < width:
+            if buffer_width < width:
                 width += 250
-            if self.buffer.GetHeight() < height:
+            if buffer_height < height:
                 height += 250
 
-        if self.buffer is None or width != self.buffer.GetWidth() or height != self.buffer.GetHeight():
-            #print 'create new buffer!!!!!!!!', (width, height)
-            self.buffer = wx_bitmap(width, height, 32)
+        if self.buffer is None or width != buffer_width or height != buffer_height:
+            self.buffer = self.create_bitmap(width, height)
+
+    def create_bitmap(self, width, height):
+        if self.scale_factor != 1.0 and WX4 and hasattr(wx.Bitmap, 'CreateWithDIPSize'):
+            # HiDPI: allocate scale_factor times more pixels; drawing is still done in logical coordinates
+            bitmap = wx.Bitmap()
+            if bitmap.CreateWithDIPSize(wx.Size(width, height), self.scale_factor, 32):
+                return bitmap
+        return wx_bitmap(width, height, 32)
 
     def svg_to_page(self, svg):
         try:
@@ -947,7 +973,7 @@ class SvgRenderer(object):
             if '%' in width:
                 # 1.3.6.2 [JWdJ] 2015-02-12 Added for %%bgcolor
                 if width == height == '100%':
-                    x, y, width, height = map(float, (0, 0, self.buffer.GetWidth(), self.buffer.GetHeight()))
+                    x, y, width, height = map(float, (0, 0) + self.buffer_logical_size())
                 else:
                     return
             else:
