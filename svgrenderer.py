@@ -378,7 +378,9 @@ class SvgRenderer(object):
         self.default_transform = None
 
     def buffer_logical_size(self):
-        b = self.buffer
+        return self.buffer_logical_size_of(self.buffer)
+
+    def buffer_logical_size_of(self, b):
         if b is None:
             return 0, 0
         if WX4 and hasattr(b, 'GetLogicalWidth'):

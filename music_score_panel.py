@@ -61,6 +61,7 @@ class MusicScorePanel(wx.ScrolledWindow):
         self.book_max_cached_pages = 8
         self.book_gap = 16
         self.book_layout_key = None
+        self.book_highlight_composite = None  # (key, bitmap) of the current page with follow-score highlights
 
     def reset_scrolling(self):
         self.SetVirtualSize((self.buffer_width, self.buffer_height))
@@ -81,6 +82,8 @@ class MusicScorePanel(wx.ScrolledWindow):
         ''' show all pages stacked in one continuous scrollable view (keeps the scroll position) '''
         self.book_pages = list(pages)
         self.book_page_bitmaps.clear()
+        self.book_highlight_composite = None
+        self.highlighted_notes = None
         self.book_current_index = -1
         if self.book_pages:
             self.set_book_current_page(min(max(current_index, 0), len(self.book_pages) - 1))
@@ -96,6 +99,8 @@ class MusicScorePanel(wx.ScrolledWindow):
             self.book_current_index = -1
             self.book_page_bitmaps.clear()
             self.book_layout_key = None
+            self.book_highlight_composite = None
+            self.highlighted_notes = None
             self.current_page = self.renderer.empty_page
             self.reset_scrolling()
             self.Refresh()
@@ -126,6 +131,9 @@ class MusicScorePanel(wx.ScrolledWindow):
                 self.book_pages[old].clear_note_selection()
                 self.invalidate_book_page(old)
             self.book_current_index = index
+            # follow-score indices belong to the previous page
+            self.highlighted_notes = None
+            self.book_highlight_composite = None
         self.current_page = self.book_pages[index]
 
     def book_page_index_at_y(self, y):
@@ -167,6 +175,27 @@ class MusicScorePanel(wx.ScrolledWindow):
             self.book_page_bitmaps.popitem(last=False)
         return bitmap
 
+    def get_book_highlight_composite(self, index, page_bitmap):
+        ''' copy of the page bitmap with the follow-score notes drawn on top. Drawing into a MemoryDC on the same
+            kind of bitmap the note matrices were captured from keeps positions exact (also on HiDPI). '''
+        key = (index, frozenset(self.highlighted_notes), self.highlight_follow, id(page_bitmap))
+        if self.book_highlight_composite is not None and self.book_highlight_composite[0] == key:
+            return self.book_highlight_composite[1]
+        page = self.book_pages[index]
+        width, height = self.renderer.buffer_logical_size_of(page_bitmap)
+        bitmap = self.renderer.create_bitmap(width, height)
+        dc = wx.MemoryDC(bitmap)
+        try:
+            dc.DrawBitmap(page_bitmap, 0, 0)
+            indices = [i for i in self.highlighted_notes if i < len(page.note_draw_info)]
+            self.renderer.draw_notes(page=page, note_indices=indices, highlight=True, dc=dc, highlight_follow=self.highlight_follow)
+        except Exception:
+            print('Warning: ' + traceback.format_exc())
+        finally:
+            dc.SelectObject(wx.NullBitmap)
+        self.book_highlight_composite = (key, bitmap)
+        return bitmap
+
     def ensure_book_page_drawn(self, index):
         if self.book_pages and 0 <= index < len(self.book_pages):
             self.get_book_page_bitmap(index)
@@ -194,7 +223,10 @@ class MusicScorePanel(wx.ScrolledWindow):
             bottom = top + page.svg_height * z
             if bottom < vy or top > vy + ch:
                 continue
-            dc.DrawBitmap(self.get_book_page_bitmap(i), 0, int(top))
+            bitmap = self.get_book_page_bitmap(i)
+            if i == self.book_current_index and self.highlighted_notes:
+                bitmap = self.get_book_highlight_composite(i, bitmap)
+            dc.DrawBitmap(bitmap, 0, int(top))
         if self.drag_rect and 0 <= self.book_current_index < len(self.book_page_tops):
             self.draw_drag_rect(dc, y_offset=self.book_page_tops[self.book_current_index])
 
@@ -445,7 +477,14 @@ class MusicScorePanel(wx.ScrolledWindow):
 
     def draw_notes_highlighted(self, note_indices, highlight_follow=False):
         if self.is_book_mode():
-            return  # follow-score highlighting is not supported in book view
+            # kept until cleared with None; paint_book draws them on top of the current page
+            new_notes = set(note_indices) if note_indices else None
+            if new_notes != self.highlighted_notes or highlight_follow != self.highlight_follow:
+                self.highlighted_notes = new_notes
+                self.highlight_follow = highlight_follow
+                self.Refresh()
+                self.Update()
+            return
         self.highlighted_notes = note_indices
         self.redrawing = True
         self.highlight_follow = highlight_follow

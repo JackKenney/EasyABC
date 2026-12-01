@@ -5291,7 +5291,7 @@ class MainFrame(wx.Frame):
         self.UpdateTimingSliderVisibility()
         if enabled:
             if self.played_notes_timeline is None and self.current_midi_tune and self.current_svg_tune:
-                self.played_notes_timeline = self.extract_note_timings(self.current_midi_tune, self.current_svg_tune)
+                self.played_notes_timeline = self.get_note_timings(self.current_midi_tune, self.current_svg_tune)
         else:
             self.music_pane.draw_notes_highlighted(None)
 
@@ -5495,7 +5495,9 @@ class MainFrame(wx.Frame):
                 break
 
         self.current_time_slice = current_time_slice
-        if current_time_slice.page == self.current_page_index:
+        book_view = self.is_book_view() and self.music_pane.is_book_mode()
+        shown_page_index = self.music_pane.book_current_index if book_view else self.current_page_index
+        if current_time_slice.page == shown_page_index:
             try:
                 self.music_pane.draw_notes_highlighted(current_time_slice.indices, highlight_follow=True)
             except:
@@ -5523,8 +5525,12 @@ class MainFrame(wx.Frame):
 
         if future_time_slice is not None:
             try:
-                if future_time_slice.page != self.current_page_index:
-                    self.select_page(future_time_slice.page)
+                if future_time_slice.page != shown_page_index:
+                    if book_view:
+                        self.music_pane.set_book_current_page(future_time_slice.page)
+                        self.music_pane.ensure_book_page_drawn(future_time_slice.page)
+                    else:
+                        self.select_page(future_time_slice.page)
                     self.scroll_to_notes(self.music_pane.current_page, future_time_slice.indices)
                 elif future_time_slice.svg_row != self.last_played_svg_row and future_time_slice.indices:
                     self.last_played_svg_row = future_time_slice.svg_row
@@ -5537,6 +5543,9 @@ class MainFrame(wx.Frame):
         if not indices:
             return
         x, y, _, _, _ = page.notes[max(indices)]
+        if self.is_book_view() and self.music_pane.is_book_mode():
+            self.center_music_pane_on_pixels(self.music_pane.book_current_index, x, y)
+            return
         #if len(indices) > 1:
         #    x2, y2, _, _, _ = page.notes[min(indices)]
         #    x = (x + x2) // 2
@@ -8970,14 +8979,15 @@ class MainFrame(wx.Frame):
 
         tempo_multiplier = self.get_tempo_multiplier()
 
-        follow_score = not self.settings['midiplayer_path'] and self.settings.get('follow_score', False) and not self.is_book_view()
+        follow_score = not self.settings['midiplayer_path'] and self.settings.get('follow_score', False)
+        self.current_play_tune = tune
         self.played_notes_timeline = None
         if follow_score:
             abc_for_ea = remove_ties_from_abc(abc)
             try:
                 self.current_midi_tune = AbcToMidi(abc_for_ea, tune.header, self.cache_dir, self.settings, self.statusbar, tempo_multiplier, \
                     add_follow_score_markers=follow_score)
-                self.played_notes_timeline = self.extract_note_timings(self.current_midi_tune, self.current_svg_tune)
+                self.played_notes_timeline = self.get_note_timings(self.current_midi_tune, self.current_svg_tune)
             except Exception as e:
                 error_msg = traceback.format_exc()
                 execmessages += error_msg
@@ -9000,9 +9010,28 @@ class MainFrame(wx.Frame):
             else:
                 self.do_load_media_file(midi_file)
 
-    def extract_note_timings(self, midi_tune, svg_tune):
+    def get_note_timings(self, midi_tune, svg_tune):
+        ''' extract_note_timings, translating single-tune rows to whole-document rows in book view '''
+        tune = getattr(self, 'current_play_tune', None)
+        if not (self.is_book_view() and self.music_pane.is_book_mode()):
+            return self.extract_note_timings(midi_tune, svg_tune)
+        if not tune or not svg_tune:
+            return []
+        # what the single-tune render would have been; its rows are what the midi markers refer to
+        ref_abc_tune = AbcTune(process_abc_code(self.settings, tune.abc, tune.header,
+                                                minimal_processing=not self.settings.get('reduced_margins', True)))
+        num_header_lines, _ = self.get_num_extra_header_lines(tune)
+        tune_start_line = self.editor.LineFromPosition(tune.offset_start)
+        # single-tune row r -> editor line r + tune_start_line - num_header_lines - 1 -> book row line + k + 1
+        row_delta = tune_start_line - num_header_lines + self._book_header_lines
+        first_row = next((r for r in self._book_note_rows if r >= tune_start_line + self._book_header_lines + 1), None)
+        start_page = self._book_row_to_page.get(first_row, 0)
+        return self.extract_note_timings(midi_tune, svg_tune, ref_abc_tune=ref_abc_tune, row_delta=row_delta, start_page=start_page)
+
+    def extract_note_timings(self, midi_tune, svg_tune, ref_abc_tune=None, row_delta=0, start_page=0):
         midi2abc_path = self.settings['midi2abc_path']
-        if not svg_tune or not midi2abc_path or svg_tune.abc_tune.x_number != midi_tune.abc_tune.x_number:
+        svg_abc_tune = ref_abc_tune or (svg_tune.abc_tune if svg_tune else None)
+        if not svg_tune or not midi2abc_path or not svg_abc_tune or svg_abc_tune.x_number != midi_tune.abc_tune.x_number:
             return []
 
         page_count = svg_tune.page_count
@@ -9014,14 +9043,19 @@ class MainFrame(wx.Frame):
             return []
 
         pages = [svg_tune.render_page(p, self.renderer) for p in range(page_count)]
-        page_index = 0
+        start_page = start_page if 0 <= start_page < page_count else 0
+        page_index = start_page
         page = pages[page_index]
 
-        svg_rows = svg_tune.abc_tune.note_line_indices
+        svg_rows = svg_abc_tune.note_line_indices
         midi_rows = midi_tune.abc_tune.note_line_indices
 
         midi_lines = midi_tune.abc_tune.abc_lines
-        svg_lines = svg_tune.abc_tune.abc_lines
+        svg_lines = svg_abc_tune.abc_lines
+
+        def svg_line_at(svg_row):
+            i = svg_row - 1 - row_delta
+            return svg_lines[i] if 0 <= i < len(svg_lines) else ''
 
         midi_col_to_svg_col = midi_tune.abc_tune.midi_col_to_svg_col
 
@@ -9037,7 +9071,7 @@ class MainFrame(wx.Frame):
         if len(midi_rows) != len(svg_rows):
             return []  # out of sync
 
-        svg_rows = [i + 1 for i in svg_rows]
+        svg_rows = [i + 1 + row_delta for i in svg_rows]
         midi_rows = [i + 1 for i in midi_rows]
 
         errors = defaultdict(lambda: defaultdict(int))
@@ -9082,7 +9116,7 @@ class MainFrame(wx.Frame):
         for line in lines:
             m = new_track_re.match(line)
             if m is not None:
-                page_index = 0
+                page_index = start_page
                 page = pages[page_index]
                 active_notes = {}
                 indices = set()
@@ -9174,7 +9208,7 @@ class MainFrame(wx.Frame):
                         prev_col = col
                     if svg_row > 1:
                         # output previous abc line from svg
-                        lines.append(u'SVG{0:03d}:{1}'.format(svg_row-1, svg_lines[svg_row-2]))
+                        lines.append(u'SVG{0:03d}:{1}'.format(svg_row-1, svg_line_at(svg_row-1)))
 
                     lines.append(u'Errors:{0}'.format(''.join(line_parts)))
                 else:
@@ -9182,7 +9216,7 @@ class MainFrame(wx.Frame):
 
             if svg_cols:
                 # output abc line from svg
-                svg_line = svg_lines[svg_row-1]
+                svg_line = svg_line_at(svg_row)
                 lines.append(u'SVG{0:03d}:{1}'.format(svg_row, svg_line))
                 decoded_svg_line = abc_text_to_unicode(svg_line).encode('utf-8').decode('ascii', 'replace').replace('\uFFFD', '?')
                 if decoded_svg_line != svg_line:
@@ -9497,9 +9531,15 @@ class MainFrame(wx.Frame):
         pane.Refresh()
 
     def center_music_pane_on(self, page_index, x, y):
+        ''' x, y in svg units of the page '''
+        self.center_music_pane_on_pixels(page_index, self.zoom_factor * x, self.zoom_factor * y)
+
+    def center_music_pane_on_pixels(self, page_index, x, y):
+        ''' x, y in zoomed pixels relative to the top-left of the page '''
         pane = self.music_pane
-        x = self.zoom_factor * x
-        y = pane.book_page_tops[page_index] + self.zoom_factor * y
+        if not (0 <= page_index < len(pane.book_page_tops)):
+            return
+        y = pane.book_page_tops[page_index] + y
         sx, sy = pane.CalcUnscrolledPosition((0, 0))
         vw, vh = pane.VirtualSize
         w, h = pane.ClientSize
@@ -9528,9 +9568,10 @@ class MainFrame(wx.Frame):
         tune = evt.GetValue()
         same_tune = tune.is_equal(self.current_svg_tune)
         self.current_svg_tune = tune
-        if not same_tune and not self.is_book_view():
+        if not same_tune:
             self.music_and_score_out_of_sync()
-            self.current_page_index = 0 # 1.3.7.2 [JWDJ] always go to first page after switching tunes
+            if not self.is_book_view():
+                self.current_page_index = 0 # 1.3.7.2 [JWDJ] always go to first page after switching tunes
 
         self.svg_tunes.add(tune) # 1.3.6.3 [JWDJ] for proper disposable of svg files
         self.UpdateMusicPane()
