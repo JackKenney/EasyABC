@@ -4670,6 +4670,8 @@ class MainFrame(wx.Frame):
         self.editor.Bind(wx.EVT_KEY_DOWN, self.OnKeyDownEvent)
         self.editor.Bind(wx.EVT_CHAR, self.OnCharEvent)
         self.editor.CmdKeyAssign(ord('+'), stc.STC_SCMOD_CTRL, stc.STC_CMD_ZOOMIN)
+        # '+' shares the '=' key on most layouts, so Cmd/Ctrl+= ("Cmd++") must zoom in too
+        self.editor.CmdKeyAssign(ord('='), stc.STC_SCMOD_CTRL, stc.STC_CMD_ZOOMIN)
         self.editor.CmdKeyAssign(ord('-'), stc.STC_SCMOD_CTRL, stc.STC_CMD_ZOOMOUT)
         # VSCode-style multi-cursor support
         self.editor.SetMultipleSelection(True)
