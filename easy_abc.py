@@ -165,6 +165,7 @@ from fractions import Fraction
 from music_score_panel import MusicScorePanel
 from svgrenderer import SvgRenderer
 import itertools
+import bisect
 from aligner import align_lines, extract_incipit, bar_sep, bar_sep_without_space, get_bar_length, bar_and_voice_overlay_sep
 if sys.version_info >= (3,0,0):
     from queue import Queue # 1.3.6.2 [JWdJ] 2015-02
@@ -4488,6 +4489,13 @@ class MainFrame(wx.Frame):
         self.last_line_number_selected = -1
         self.queue_number_refresh_music = 0
         self.queue_number_follow_score = 0
+        # book view: whole document rendered in one continuous music pane
+        self._book_view_text = None
+        self._book_header_lines = 0
+        self._book_row_to_page = {}
+        self._book_note_rows = []
+        self._book_page_cache = {}
+        self._book_center_suppressed = False
         self.queue_number_movement = 0
         self.field_reference_frame = None
         self.find_data = wx.FindReplaceData()
@@ -4988,8 +4996,25 @@ class MainFrame(wx.Frame):
                 else:
                     wx.MessageBox(_("There was a problem printing.\nPerhaps your current printer is not set correctly?"), _("Printing"), wx.OK)
 
+    def get_tune_at_line(self, line_no):
+        ''' the tune that contains the given editor line (independent of the tune list selection) '''
+        found_index = next((i for i, (index, title, startline) in enumerate(self.tunes) if startline > line_no), len(self.tunes)) - 1
+        if found_index < 0:
+            return None
+        get_item_data = self.tune_list.GetItemData
+        listbox_index = next((i for i in xrange(self.tune_list.GetItemCount()) if get_item_data(i) == found_index), -1)  # list could be sorted
+        if listbox_index < 0:
+            return None
+        return self.GetTune(listbox_index)
+
     def GetAbcToPlay(self, min_selected_notes=3):
-        tune = self.GetSelectedTune()
+        book_view = self.is_book_view() and self.music_pane.is_book_mode()
+        if book_view and self.selected_note_descs:
+            # svg rows refer to the whole document: take the tune of the selected notes, not the tune list selection
+            first_row = min(desc[2] for desc in self.selected_note_descs)
+            tune = self.get_tune_at_line(first_row - self._book_header_lines - 1)
+        else:
+            tune = self.GetSelectedTune()
         if tune:
             position, end_position = tune.offset_start, tune.offset_end
             if end_position > position and len(self.selected_note_descs) >= min_selected_notes: ## and False:
@@ -5010,11 +5035,23 @@ class MainFrame(wx.Frame):
                 temp = text.replace('\r\n', ' \n').replace('\r', '\n')  # re.sub(r'\r\n|\r', '\n', text)
                 line_start_offset = [m.start(0) for m in re.finditer(r'(?m)^', temp)]
 
+                if book_view:
+                    tune_start_line = self.editor.LineFromPosition(position)
+                    def line_index_in_tune(abc_row):
+                        return abc_row - self._book_header_lines - 1 - tune_start_line
+                else:
+                    def line_index_in_tune(abc_row):
+                        return abc_row - num_header_lines - 1
+
                 selected_note_offsets = []
                 offset_chord = 0
                 for (_, _, abc_row, abc_col, desc) in self.selected_note_descs:
-                    abc_row -= num_header_lines
-                    note_offset = line_start_offset[abc_row-1]+abc_col
+                    line_index = line_index_in_tune(abc_row)
+                    if not (0 <= line_index < len(line_start_offset)):
+                        continue  # note belongs to another tune (a book page can show several tunes)
+                    note_offset = line_start_offset[line_index]+abc_col
+                    if note_offset + offset_chord + 1 >= len(text):
+                        continue
                     if text[note_offset] == '[':
                         offset_chord += 1
                     if text[note_offset+offset_chord+1] == ']':
@@ -5078,10 +5115,16 @@ class MainFrame(wx.Frame):
 
 
         self.editor.SetFocus()
-        tune = self.GetSelectedTune()
-        if not tune:
-            return
-        num_header_lines, first_note_line_index = self.get_num_extra_header_lines(tune)
+        if self.is_book_view() and self.music_pane.is_book_mode():
+            # the whole document was rendered: svg rows map directly onto editor lines
+            self.suppress_book_centering()
+            tune = Tune(None, '', '', 0, self.editor.GetTextLength(), '', '', 0)
+            num_header_lines = self._book_header_lines
+        else:
+            tune = self.GetSelectedTune()
+            if not tune:
+                return
+            num_header_lines, first_note_line_index = self.get_num_extra_header_lines(tune)
         if 1==0: #self.is_really_playing and self.played_notes_timeline and selected_note_indices and close_note_index is None:
             page_index = self.music_pane.current_page.index
             note_index = min(selected_note_indices)
@@ -5203,7 +5246,7 @@ class MainFrame(wx.Frame):
     def play(self):
         self.play_timer_interval = gui_update_interval
         self.play_timer.Start(self.play_timer_interval)
-        if self.settings.get('follow_score', False) and self.current_page_index != 0:
+        if self.settings.get('follow_score', False) and self.current_page_index != 0 and not self.is_book_view():
             self.select_page(0)
         wx.CallAfter(self.mc.Play)
 
@@ -5368,6 +5411,8 @@ class MainFrame(wx.Frame):
         if self.zoom_factor != old_factor:
             self.renderer.zoom = self.zoom_factor # 1.3.6.2 [JWdJ] 2015-02
             self.music_pane.redraw()
+            if self.is_book_view():
+                self.ScrollBookViewToMatchEditor(select_closest_note=False)
 
     def OnZoomSliderClick(self, evt):
         if evt.ControlDown() or evt.ShiftDown():
@@ -6596,6 +6641,7 @@ class MainFrame(wx.Frame):
 
     def refresh_tunes(self):
         self.last_refresh_time = datetime.now()
+        self._book_view_text = None
         self.UpdateTuneListAndReselectTune()
         self.OnTuneSelected(None)
 
@@ -7080,6 +7126,7 @@ class MainFrame(wx.Frame):
         self.mni_auto_refresh = append_menu_item(view_menu, _("&Automatically refresh music as I type"), "", None, kind=wx.ITEM_CHECK)
         view_menu.AppendSeparator()
         self.mni_reduced_margins = append_menu_item(view_menu, _("&Use reduced margins when displaying tunes on screen"), "", self.OnReducedMargins, kind=wx.ITEM_CHECK)
+        self.mni_book_view = append_menu_item(view_menu, _("Show &all tunes in one continuous view"), "", self.OnBookView, kind=wx.ITEM_CHECK)
         append_menu_item(view_menu, _("&Change editor font..."), "", self.OnChangeFont)
         append_menu_item(view_menu, _("&Use default editor font"), "", self.OnUseDefaultFont)
         view_menu.AppendSeparator()
@@ -7691,6 +7738,10 @@ class MainFrame(wx.Frame):
         Nothing to return
         """
         
+        if self.is_book_view():
+            if select_closest_note or select_closest_page:
+                self.ScrollBookViewToMatchEditor(select_closest_note=select_closest_note)
+            return
         tune = self.GetSelectedTune()
         if not tune or not self.current_svg_tune or (not select_closest_note and not select_closest_page):
             #FAU: No need to continue to process
@@ -7922,7 +7973,8 @@ class MainFrame(wx.Frame):
                     tune_list.DeselectAll()
                     tune_list.SelectItem(index)
                     tune_list.EnsureVisible(index)
-                    self.music_pane.Scroll(0, 0)
+                    if not self.is_book_view():
+                        self.music_pane.Scroll(0, 0)
 
         if self.abc_assist_panel.IsShown():
             self.abc_assist_panel.update_assist()
@@ -8918,7 +8970,7 @@ class MainFrame(wx.Frame):
 
         tempo_multiplier = self.get_tempo_multiplier()
 
-        follow_score = not self.settings['midiplayer_path'] and self.settings.get('follow_score', False)
+        follow_score = not self.settings['midiplayer_path'] and self.settings.get('follow_score', False) and not self.is_book_view()
         self.played_notes_timeline = None
         if follow_score:
             abc_for_ea = remove_ties_from_abc(abc)
@@ -9271,10 +9323,16 @@ class MainFrame(wx.Frame):
         self.editor.SetFocus()
 
     def select_page(self, page_index):
+        if self.is_book_view() and self.music_pane.is_book_mode():
+            self.music_pane.scroll_to_book_page(page_index)
+            return
         self.current_page_index = page_index
         self.UpdateMusicPane()
 
     def UpdateMusicPane(self):
+        if self.is_book_view():
+            self.UpdateBookView()
+            return
         pages = self.current_svg_tune.page_count
         # 1.3.6.2 [JWdJ] 2015-02
         if self.cur_page_combo.GetCount() != pages:
@@ -9311,13 +9369,166 @@ class MainFrame(wx.Frame):
             wx.CallLater(600, self.SetErrorMessage, u'Internal error when drawing svg: %s' % error_msg)
             self.music_pane.clear()
 
+    def get_book_view_header_line_count(self):
+        ''' number of lines that process_abc_code puts in front of the document '''
+        sentinel = '%EASYABC_BOOK_VIEW_SENTINEL'
+        processed = process_abc_code(self.settings, sentinel + '\n', '',
+                                     minimal_processing=not self.settings.get('reduced_margins', True))
+        for i, line in enumerate(text_to_lines(processed)):
+            if line.startswith(sentinel):
+                return i
+        return 0
+
+    def UpdateBookView(self):
+        svg_tune = self.current_svg_tune
+        if self.cur_page_combo.Parent.IsShown():
+            self.cur_page_combo.Parent.Show(False)
+            if wx.Platform != "__WXMSW__":
+                self.toolbar.Realize()
+        try:
+            renderer = self.renderer
+            if svg_tune.abc_tune:
+                renderer.tune_with_multivoice = svg_tune.abc_tune.get_voice_count() > 1
+            # reuse parsed pages whose svg did not change (typing usually only changes a few pages)
+            new_cache = {}
+            pages = []
+            for i, svg_file in enumerate(svg_tune.svg_files):
+                with open(svg_file, 'rb') as f:
+                    svg = f.read()
+                key = hashlib.md5(svg).hexdigest()
+                page = self._book_page_cache.get(key)
+                if page is None or key in new_cache:
+                    page = renderer.svg_to_page(svg)
+                page.index = i
+                page.clear_note_selection()
+                new_cache[key] = page
+                svg_tune.pages[i] = page
+                pages.append(page)
+            self._book_page_cache = new_cache
+
+            row_to_page = {}
+            for i, page in enumerate(pages):
+                if page.notes_in_row:
+                    for row, notes in page.notes_in_row.items():
+                        if any(n.note_type in ('N', 'R') for n in notes):
+                            row_to_page.setdefault(row, i)
+            self._book_row_to_page = row_to_page
+            self._book_note_rows = sorted(row_to_page)
+            self._book_header_lines = self.get_book_view_header_line_count()
+
+            self.music_pane.set_book_pages(pages, self.music_pane.book_current_index)
+            self.ScrollBookViewToMatchEditor(select_closest_note=True)
+            self.update_statusbar_and_messages()
+        except Exception as e:
+            error_msg = traceback.format_exc()
+            wx.CallLater(600, self.SetErrorMessage, u'Internal error when drawing svg: %s' % error_msg)
+            self.music_pane.clear()
+
+    def ScrollBookViewToMatchEditor(self, select_closest_note=False):
+        ''' book view: highlight the note at the cursor and scroll it to the vertical centre of the music pane '''
+        pane = self.music_pane
+        if not pane.is_book_mode() or not pane.book_pages or not self._book_note_rows:
+            return
+        editor = self.editor
+        row_offset = -1 - self._book_header_lines   # svg row = editor line - row_offset
+        caret_pos = editor.GetCurrentPos()
+        caret_line = editor.LineFromPosition(caret_pos)
+        caret_row = caret_line - row_offset
+
+        note_rows = self._book_note_rows
+        if caret_row in self._book_row_to_page:
+            target_row = caret_row
+            on_note_line = True
+        else:
+            on_note_line = False
+            i = bisect.bisect_left(note_rows, caret_row)
+            prev_row = note_rows[i - 1] if i > 0 else None
+            next_row = note_rows[i] if i < len(note_rows) else None
+            # after the music of a tune (lyrics, comments, blank lines) stay at that tune,
+            # in a tune header (X:, T:, K:, ...) look ahead to the music that follows
+            tune_start_line = max([startline for (_, _, startline) in self.tunes if startline <= caret_line] or [-1])
+            if prev_row is not None and (next_row is None or prev_row + row_offset >= tune_start_line):
+                target_row = prev_row
+            else:
+                target_row = next_row
+        page_index = self._book_row_to_page[target_row]
+        pane.set_book_current_page(page_index)
+        pane.ensure_book_page_drawn(page_index)
+        page = pane.book_pages[page_index]
+
+        closest = None
+        if on_note_line:
+            p1, p2 = editor.GetSelection()
+            multi = p1 != p2
+            if multi:
+                p2 -= 1
+            line_p2 = editor.LineFromPosition(p2)
+            closest = self.closestNoteData(page, row_offset, line_p2, p2 - editor.PositionFromLine(line_p2))
+            if select_closest_note:
+                page.clear_note_selection()
+                indices = []
+                if closest is not None:
+                    indices = list(page.get_indices_for_row_col(closest.row, closest.col))
+                    if multi:
+                        line_p1 = editor.LineFromPosition(p1)
+                        closest_p1 = None
+                        if self._book_row_to_page.get(line_p1 - row_offset) == page_index:
+                            closest_p1 = self.closestNoteData(page, row_offset, line_p1, p1 - editor.PositionFromLine(line_p1))
+                        if closest_p1 is not None:
+                            indices = sorted(self.FindNotesIndicesBetween2Notes(page, closest_p1, closest))
+                            if p1 == caret_pos:
+                                closest = closest_p1
+                for i in indices:
+                    page.add_note_to_selection(i)
+                self.selected_note_indices = list(indices)
+                self.selected_note_descs = [page.notes[i] for i in indices if i < len(page.notes)]
+                pane.invalidate_book_page(page_index)
+        elif select_closest_note and page.selected_indices:
+            page.clear_note_selection()
+            self.selected_note_indices = []
+            self.selected_note_descs = []
+            pane.invalidate_book_page(page_index)
+
+        if closest is None:
+            notes = [n for n in page.notes_in_row[target_row] if n.note_type in ('N', 'R')]
+            closest = notes[0] if notes else None
+        if closest is not None and not self._book_center_suppressed:
+            self.center_music_pane_on(page_index, closest.x, closest.y)
+        pane.Refresh()
+
+    def center_music_pane_on(self, page_index, x, y):
+        pane = self.music_pane
+        x = self.zoom_factor * x
+        y = pane.book_page_tops[page_index] + self.zoom_factor * y
+        sx, sy = pane.CalcUnscrolledPosition((0, 0))
+        vw, vh = pane.VirtualSize
+        w, h = pane.ClientSize
+        new_sx, new_sy = sx, y - h / 2
+        margin = 50
+        if not sx + margin <= x <= w + sx - margin:
+            new_sx = x - w + w / 5
+        new_sx = max(0, min(new_sx, max(0, vw - w)))
+        new_sy = max(0, min(new_sy, max(0, vh - h)))
+        ux, uy = pane.GetScrollPixelsPerUnit()
+        ux, uy = ux or 1, uy or 1
+        target = (int(round(new_sx / ux)), int(round(new_sy / uy)))
+        if target != (int(round(sx / ux)), int(round(sy / uy))):
+            pane.Scroll(*target)
+
+    def suppress_book_centering(self, milliseconds=500):
+        ''' a click in the music pane moves the cursor; do not make the score jump away under the mouse '''
+        self._book_center_suppressed = True
+        def release():
+            self._book_center_suppressed = False
+        wx.CallLater(milliseconds, release)
+
     # 1.3.6.2 [JWdJ] 2015-02
     def OnMusicUpdateDone(self, evt): # MusicUpdateDoneEvent
         # MusicUpdateThread.run posts an event MusicUpdateDoneEvent with the svg_files
         tune = evt.GetValue()
         same_tune = tune.is_equal(self.current_svg_tune)
         self.current_svg_tune = tune
-        if not same_tune:
+        if not same_tune and not self.is_book_view():
             self.music_and_score_out_of_sync()
             self.current_page_index = 0 # 1.3.7.2 [JWDJ] always go to first page after switching tunes
 
@@ -9433,8 +9644,15 @@ class MainFrame(wx.Frame):
         self.update_multi_tunes_menu_items()
 
         tune = self.GetSelectedTune()
+        if self.is_book_view():
+            # render the whole document, but only when the text changed (not when the cursor moves to another tune)
+            text = self.editor.GetText()
+            if text != self._book_view_text:
+                self._book_view_text = text
+                self.music_update_thread.ConvertAbcToSvg(text, '')
         if tune:
-            self.music_update_thread.ConvertAbcToSvg(tune.abc, tune.header)
+            if not self.is_book_view():
+                self.music_update_thread.ConvertAbcToSvg(tune.abc, tune.header)
             if evt and (wx.Window.FindFocus() != self.editor and not (self.find_dialog and self.find_dialog.IsActive() or self.replace_dialog and self.replace_dialog.IsActive())):
                 # 1.3.6.2 [JWdJ] 2015-02
                 self.music_pane.current_page.clear_note_selection()
@@ -9451,7 +9669,10 @@ class MainFrame(wx.Frame):
 
                 self.editor.SetSelection(tune.offset_start, tune.offset_start)
                 self.editor.ScrollToLine(self.editor.LineFromPosition(tune.offset_start))
-                self.music_pane.Scroll(0, 0)
+                if self.is_book_view():
+                    self.ScrollBookViewToMatchEditor(select_closest_note=False)
+                else:
+                    self.music_pane.Scroll(0, 0)
 
                 self.error_pane = self.manager.GetPane('error message').Hide()
                 self.manager.Update()
@@ -9814,6 +10035,17 @@ class MainFrame(wx.Frame):
         self.settings['reduced_margins'] = self.mni_reduced_margins.IsChecked()
         self.refresh_tunes()
 
+    def is_book_view(self):
+        return self.settings.get('book_view', False)
+
+    def OnBookView(self, evt):
+        self.settings['book_view'] = self.mni_book_view.IsChecked()
+        self._book_view_text = None
+        self._book_page_cache = {}
+        self.music_pane.clear_book()
+        self.music_pane.Scroll(0, 0)
+        self.refresh_tunes()
+
     def load_settings(self):
         try:
             with open(self.settings_file, 'rb') as f:
@@ -9862,6 +10094,7 @@ class MainFrame(wx.Frame):
         self.author = settings.get('author', '')
         self.mni_auto_refresh.Check(settings.get('auto_refresh', True))
         self.mni_reduced_margins.Check(settings.get('reduced_margins', True))
+        self.mni_book_view.Check(settings.get('book_view', False))
         self.mni_TA_active.Check(settings.get('typing_assistance_active', True))
         self.mni_TA_auto_case.Check(settings.get('typing_assistance_auto_case', False))
         self.mni_TA_do_re_mi.Check(settings.get('typing_assistance_do_re_mi', False))
@@ -9910,6 +10143,7 @@ class MainFrame(wx.Frame):
         settings['score_zoom'] = self.zoom_slider.GetValue()
         settings['auto_refresh'] = self.mni_auto_refresh.IsChecked()
         settings['reduced_margins'] = self.mni_reduced_margins.IsChecked()
+        settings['book_view'] = self.mni_book_view.IsChecked()
         settings['typing_assistance_active'] = self.mni_TA_active.IsChecked()
         settings['typing_assistance_auto_case'] = self.mni_TA_auto_case.IsChecked()
         settings['typing_assistance_do_re_mi'] = self.mni_TA_do_re_mi.IsChecked()

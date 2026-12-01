@@ -1,6 +1,8 @@
 import wx
 import traceback
 import sys
+import math
+from collections import OrderedDict
 from wxhelper import wx_cursor, wx_colour
 PY3 = sys.version_info.major > 2
 WX4 = wx.version().startswith('4')
@@ -51,6 +53,14 @@ class MusicScorePanel(wx.ScrolledWindow):
         self.highlighted_notes = None
         self.highlight_follow = False
         self.previous_selection = set()
+        # book view: all pages of the whole document stacked vertically, only visible pages are drawn
+        self.book_pages = None
+        self.book_page_tops = []
+        self.book_current_index = -1
+        self.book_page_bitmaps = OrderedDict()  # page index -> (cache key, bitmap)
+        self.book_max_cached_pages = 8
+        self.book_gap = 16
+        self.book_layout_key = None
 
     def reset_scrolling(self):
         self.SetVirtualSize((self.buffer_width, self.buffer_height))
@@ -58,7 +68,141 @@ class MusicScorePanel(wx.ScrolledWindow):
 
     def get_xy_of_mouse_event(self, event):
         x, y = self.CalcUnscrolledPosition(event.GetX(), event.GetY())
+        if self.is_book_mode() and 0 <= self.book_current_index < len(self.book_page_tops):
+            y -= self.book_page_tops[self.book_current_index]
         return x, y
+
+    # ---- book view -------------------------------------------------------
+
+    def is_book_mode(self):
+        return self.book_pages is not None
+
+    def set_book_pages(self, pages, current_index=0):
+        ''' show all pages stacked in one continuous scrollable view (keeps the scroll position) '''
+        self.book_pages = list(pages)
+        self.book_page_bitmaps.clear()
+        self.book_current_index = -1
+        if self.book_pages:
+            self.set_book_current_page(min(max(current_index, 0), len(self.book_pages) - 1))
+        else:
+            self.current_page = self.renderer.empty_page
+        self.layout_book()
+        self.Refresh()
+
+    def clear_book(self):
+        if self.book_pages is not None:
+            self.book_pages = None
+            self.book_page_tops = []
+            self.book_current_index = -1
+            self.book_page_bitmaps.clear()
+            self.book_layout_key = None
+            self.current_page = self.renderer.empty_page
+            self.reset_scrolling()
+            self.Refresh()
+
+    def book_cache_key(self):
+        return (self.renderer.zoom, self.renderer.scale_factor, self.renderer.get_background_brush().GetColour().GetAsString(wx.C2S_HTML_SYNTAX))
+
+    def layout_book(self):
+        z = self.renderer.zoom
+        tops = []
+        y = self.book_gap
+        max_width = 0
+        for page in self.book_pages or []:
+            tops.append(y)
+            y += page.svg_height * z + self.book_gap
+            max_width = max(max_width, page.svg_width * z)
+        self.book_page_tops = tops
+        self.book_layout_key = (z, self.renderer.scale_factor)
+        self.SetVirtualSize((int(math.ceil(max_width)), int(math.ceil(y))))
+
+    def set_book_current_page(self, index):
+        ''' the current page receives mouse events and note selection; other pages lose their selection '''
+        if not self.book_pages or not (0 <= index < len(self.book_pages)):
+            return
+        if index != self.book_current_index:
+            old = self.book_current_index
+            if 0 <= old < len(self.book_pages) and self.book_pages[old].selected_indices:
+                self.book_pages[old].clear_note_selection()
+                self.invalidate_book_page(old)
+            self.book_current_index = index
+        self.current_page = self.book_pages[index]
+
+    def book_page_index_at_y(self, y):
+        tops = self.book_page_tops
+        if not tops:
+            return -1
+        index = 0
+        for i, top in enumerate(tops):
+            if top - self.book_gap / 2.0 <= y:
+                index = i
+            else:
+                break
+        return index
+
+    def invalidate_book_page(self, index):
+        self.book_page_bitmaps.pop(index, None)
+
+    def get_book_page_bitmap(self, index):
+        ''' returns the rendered bitmap of a page; this also fills page.notes which is needed for hit testing '''
+        key = self.book_cache_key()
+        entry = self.book_page_bitmaps.get(index)
+        if entry is not None and entry[0] == key:
+            self.book_page_bitmaps.move_to_end(index)
+            return entry[1]
+        page = self.book_pages[index]
+        z = self.renderer.zoom
+        width = max(1, int(math.ceil(page.svg_width * z)) + 1)
+        height = max(1, int(math.ceil(page.svg_height * z)) + 1)
+        bitmap = self.renderer.create_bitmap(width, height)
+        dc = wx.MemoryDC(bitmap)
+        try:
+            self.renderer.draw(page=page, clear_background=True, dc=dc)
+        except Exception:
+            print('Warning: ' + traceback.format_exc())
+        finally:
+            dc.SelectObject(wx.NullBitmap)
+        self.book_page_bitmaps[index] = (key, bitmap)
+        while len(self.book_page_bitmaps) > self.book_max_cached_pages:
+            self.book_page_bitmaps.popitem(last=False)
+        return bitmap
+
+    def ensure_book_page_drawn(self, index):
+        if self.book_pages and 0 <= index < len(self.book_pages):
+            self.get_book_page_bitmap(index)
+
+    def activate_book_page_under_mouse(self, event):
+        if not self.is_book_mode() or self.HasCapture():
+            return
+        x, y = self.CalcUnscrolledPosition(event.GetX(), event.GetY())
+        index = self.book_page_index_at_y(y)
+        if index >= 0:
+            self.set_book_current_page(index)
+
+    def paint_book(self, dc):
+        dc.SetBackground(self.renderer.get_background_brush())
+        dc.Clear()
+        if not self.book_pages:
+            return
+        if self.book_layout_key != (self.renderer.zoom, self.renderer.scale_factor):
+            self.layout_book()
+        z = self.renderer.zoom
+        vx, vy = self.CalcUnscrolledPosition(0, 0)
+        cw, ch = self.GetClientSize()
+        for i, top in enumerate(self.book_page_tops):
+            page = self.book_pages[i]
+            bottom = top + page.svg_height * z
+            if bottom < vy or top > vy + ch:
+                continue
+            dc.DrawBitmap(self.get_book_page_bitmap(i), 0, int(top))
+        if self.drag_rect and 0 <= self.book_current_index < len(self.book_page_tops):
+            self.draw_drag_rect(dc, y_offset=self.book_page_tops[self.book_current_index])
+
+    def scroll_to_book_page(self, index):
+        if 0 <= index < len(self.book_page_tops):
+            ux, uy = self.GetScrollPixelsPerUnit()
+            sx, sy = self.CalcUnscrolledPosition(0, 0)
+            self.Scroll(int(sx / ux) if ux else 0, int(max(0, self.book_page_tops[index] - self.book_gap) / uy) if uy else 0)
 
     # def get_path_under_mouse(self, event):
     #     x, y = self.get_xy_of_mouse_event(event)
@@ -101,6 +245,7 @@ class MusicScorePanel(wx.ScrolledWindow):
             #FAU 20250126: mouse_select_ongoing positionned to avoid the race with event of selection change in TextCtrl
             self.mouse_select_ongoing = True
             self.SetFocus()
+            self.activate_book_page_under_mouse(event)
             page = self.current_page
             old_selection = page.selected_indices.copy()
             self.previous_selection = old_selection
@@ -156,6 +301,12 @@ class MusicScorePanel(wx.ScrolledWindow):
                 self.redraw()
         else:
             x, y = self.get_xy_of_mouse_event(event)
+            if self.is_book_mode() and self.book_pages:
+                # hovering only changes the cursor shape, it must not change the active page
+                x, y = self.CalcUnscrolledPosition(event.GetX(), event.GetY())
+                index = self.book_page_index_at_y(y)
+                page = self.book_pages[index]
+                y -= self.book_page_tops[index]
             if page.hit_test(x, y) is not None:
                 self.SetCursor(self.pointer_cursor)
             else:
@@ -170,11 +321,19 @@ class MusicScorePanel(wx.ScrolledWindow):
         return False
 
     def OnDPIChanged(self, evt):
-        if self.update_scale_factor() and self.current_page != self.renderer.empty_page:
+        if self.is_book_mode():
+            self.update_scale_factor()
+            self.Refresh()
+        elif self.update_scale_factor() and self.current_page != self.renderer.empty_page:
             self.redraw()
         evt.Skip()
 
     def OnSize(self, evt):
+        if self.is_book_mode():
+            self.update_scale_factor()
+            self.Refresh()
+            evt.Skip()
+            return
         if self.update_scale_factor() and self.current_page != self.renderer.empty_page:
             self.renderer.update_buffer(self.current_page)
             self.need_redraw = True
@@ -197,6 +356,9 @@ class MusicScorePanel(wx.ScrolledWindow):
         ##else:
         dc = wx.PaintDC(self)
         self.PrepareDC(dc)
+        if self.is_book_mode():
+            self.paint_book(dc)
+            return
         if self.current_page != self.renderer.empty_page:
             if self.need_redraw:
                 self.Draw()
@@ -210,6 +372,7 @@ class MusicScorePanel(wx.ScrolledWindow):
             dc.Clear()
 
     def set_page(self, page):
+        self.clear_book()
         is_other_page = self.current_page and page and self.current_page.index != page.index
         self.current_page = page
         self.redraw()
@@ -217,12 +380,28 @@ class MusicScorePanel(wx.ScrolledWindow):
             self.Scroll(0, 0)
 
     def clear(self):
+        if self.is_book_mode():
+            self.book_pages = []
+            self.book_page_tops = []
+            self.book_page_bitmaps.clear()
+            self.book_current_index = -1
         self.current_page = self.renderer.empty_page
         self.renderer.clear()
         self.Refresh()
 
     def redraw(self):
         if self.redrawing:
+            return
+
+        if self.is_book_mode():
+            # zoom/scale changes trigger a new layout in paint_book; otherwise only the current page changed (selection)
+            if self.book_layout_key == (self.renderer.zoom, self.renderer.scale_factor):
+                self.invalidate_book_page(self.book_current_index)
+            else:
+                self.book_page_bitmaps.clear()
+                self.layout_book()
+            self.Refresh()
+            self.Update()
             return
 
         page = self.current_page
@@ -245,12 +424,13 @@ class MusicScorePanel(wx.ScrolledWindow):
         finally:
             self.redrawing = False
 
-    def draw_drag_rect(self, dc):
+    def draw_drag_rect(self, dc, y_offset=0):
         if self.drag_rect:
             dc = wx.GraphicsContext.Create(dc)
             #z = self.renderer.zoom
             #dc.Scale(z, z)
             x, y, width, height = self.drag_rect
+            y += y_offset
             #FAU Width argument for pen is an int not a float.
             #dc.SetPen( dc.CreatePen(wx.Pen(wx_colour('black'), 1.0, style=wx.DOT )) )
             dc.SetPen( dc.CreatePen(wx.Pen(wx_colour('black'), width=1, style=wx.DOT )) )
@@ -264,6 +444,8 @@ class MusicScorePanel(wx.ScrolledWindow):
             dc.DrawPath(path)
 
     def draw_notes_highlighted(self, note_indices, highlight_follow=False):
+        if self.is_book_mode():
+            return  # follow-score highlighting is not supported in book view
         self.highlighted_notes = note_indices
         self.redrawing = True
         self.highlight_follow = highlight_follow
