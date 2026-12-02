@@ -4584,6 +4584,7 @@ class MainFrame(wx.Frame):
         self.mc.OnAfterLoad += self.OnMediaLoaded
         self.mc.OnAfterStop += self.OnAfterStop
         self.play_music_thread = None
+        self.play_line_range = None  # editor lines being played by Cmd/Ctrl+Enter
 
         # 1.3.7.3 [JWDJ] Removed wx.LC_SINGLE_SEL to enable multiselect tunes
         self.tune_list = FlexibleListCtrl(self, wx.ID_ANY, style=wx.LC_REPORT) #wx.LC_NO_HEADER)
@@ -6614,19 +6615,87 @@ class MainFrame(wx.Frame):
             self.mc.Play()
             self.play_button.SetBitmap(self.pause_bitmap)
         else:
-            remove_repeats = evt.ControlDown() or evt.CmdDown()
-            # 1.3.6.3 [SS] 2015-05-04
-            if not self.settings['midiplayer_path']:
-                self.flip_tempobox(True)
-            self.bpm_slider.Enabled = self.mc.supports_tempo_change_while_playing
-            #self.play_panel.Show(not self.settings['midiplayer_path']) # 1.3.6.2 [JWdJ] 2015-02
-            # self.toolbar.Realize() # 1.3.6.3 [JWDJ] fixes toolbar repaint bug
-
-            self.current_time_slice = None
-            self.future_time_slice = None
-            self.last_played_svg_row = None
-            wx.CallAfter(self.PlayMidi, remove_repeats)
+            self.play_line_range = None
+            self.start_playback(remove_repeats=evt.ControlDown() or evt.CmdDown())
         self.editor.SetFocus()
+
+    def start_playback(self, remove_repeats=False, tune_and_abc=None):
+        # 1.3.6.3 [SS] 2015-05-04
+        if not self.settings['midiplayer_path']:
+            self.flip_tempobox(True)
+        self.bpm_slider.Enabled = self.mc.supports_tempo_change_while_playing
+        #self.play_panel.Show(not self.settings['midiplayer_path']) # 1.3.6.2 [JWdJ] 2015-02
+        # self.toolbar.Realize() # 1.3.6.3 [JWDJ] fixes toolbar repaint bug
+
+        self.current_time_slice = None
+        self.future_time_slice = None
+        self.last_played_svg_row = None
+        wx.CallAfter(self.PlayMidi, remove_repeats, tune_and_abc)
+
+    def get_abc_for_lines(self, first_line, last_line):
+        """(tune, abc) for the tune containing first_line in which only the given editor lines
+        sound. Every other music line is replaced by its inline fields (eg. [K:D]) plus the
+        zero-duration spacer 'y', so it takes no time but key/meter changes still apply and the
+        number of music lines (used by follow-score) stays the same.
+        Returns None if those lines contain no notes."""
+        editor = self.editor
+        tune = self.get_tune_at_line(first_line)
+        if not tune or tune.offset_end <= tune.offset_start:
+            return None
+        text = editor.GetTextRange(tune.offset_start, tune.offset_end)
+        tune_first_line = editor.LineFromPosition(tune.offset_start)
+        lines = re.findall(r'[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+$', text)
+
+        has_notes = False
+        result = []
+        for i, line in enumerate(lines):
+            content = line.rstrip('\r\n')
+            eol = line[len(content):]
+            is_music = content.strip() and not content.startswith('%') and not abc_field_re.match(content)
+            if first_line <= tune_first_line + i <= last_line:
+                if is_music and get_notes_from_abc(content):
+                    has_notes = True
+                result.append(line)
+            elif is_music:
+                inline_fields = ''.join(re.findall(r'\[[A-Za-z]:[^\]]*\]', content))
+                result.append(inline_fields + 'y' + eol)
+            else:
+                result.append(line)
+
+        if not has_notes:
+            return None
+        return tune, ''.join(result).rstrip()
+
+    def OnPlayCurrentLine(self, evt=None, to_end=False):
+        """Cmd/Ctrl+Enter: play the line(s) under the caret/selection; press again to pause/resume.
+        With to_end (Cmd/Ctrl+Shift+Enter) play from the start of the current line to the end of the tune."""
+        editor = self.editor
+        if self.mc is None or not self.play_button.IsEnabled():
+            return
+        main = editor.GetMainSelection()
+        first_line = editor.LineFromPosition(editor.GetSelectionNStart(main))
+        if to_end:
+            last_line = editor.GetLineCount()  # get_abc_for_lines stops at the end of the tune
+        else:
+            last_line = editor.LineFromPosition(editor.GetSelectionNEnd(main))
+        line_range = (first_line, last_line)
+
+        if self.mc.is_playing:
+            self.mc.Pause()
+            self.play_button.SetBitmap(self.play_bitmap)
+            return
+        if self.mc.is_paused:
+            if line_range == self.play_line_range:
+                self.mc.Play()
+                self.play_button.SetBitmap(self.pause_bitmap)
+                return
+            self.stop_playing()
+
+        tune_and_abc = self.get_abc_for_lines(first_line, last_line)
+        if tune_and_abc is None:
+            return  # not on a line with notes
+        self.play_line_range = line_range
+        self.start_playback(remove_repeats=True, tune_and_abc=tune_and_abc)
 
     @property
     def loop_midi_playback(self):
@@ -8510,6 +8579,11 @@ class MainFrame(wx.Frame):
         if self.handle_multi_cursor_key(evt):
             return
 
+        if key_code in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER) and evt.GetModifiers() in (wx.MOD_CONTROL, wx.MOD_CONTROL | wx.MOD_SHIFT):
+            # Cmd+Enter: play this line; Cmd+Shift+Enter: play from this line to the end (Ctrl on Windows/Linux)
+            self.OnPlayCurrentLine(to_end=evt.ShiftDown())
+            return
+
         # macOS-style deletes: Cmd+Backspace deletes to line start, Option+Backspace deletes a word
         # (forward Delete does the same towards the right). Works with multiple carets.
         if wx.Platform == "__WXMAC__" and key_code in (wx.WXK_BACK, wx.WXK_DELETE) and not evt.ShiftDown():
@@ -8966,9 +9040,9 @@ class MainFrame(wx.Frame):
             # a click should never result in an error dialog; at worst it stays silent
             execmessages += traceback.format_exc()
 
-    def PlayMidi(self, remove_repeats=False):
+    def PlayMidi(self, remove_repeats=False, tune_and_abc=None):
         global execmessages # 1.3.6 [SS] 2014-11-11
-        tune, abc = self.GetAbcToPlay()
+        tune, abc = tune_and_abc or self.GetAbcToPlay()
         if not tune:
             return
 
