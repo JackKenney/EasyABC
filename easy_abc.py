@@ -6680,11 +6680,18 @@ class MainFrame(wx.Frame):
             last_line = editor.LineFromPosition(editor.GetSelectionNEnd(main))
         line_range = (first_line, last_line)
 
-        if self.mc.is_playing:
+        if to_end:
+            # start / stop / start over: never pauses or resumes
+            if self.mc.is_playing:
+                self.stop_playing()
+                return
+            if self.mc.is_paused:
+                self.stop_playing()
+        elif self.mc.is_playing:
             self.mc.Pause()
             self.play_button.SetBitmap(self.play_bitmap)
             return
-        if self.mc.is_paused:
+        elif self.mc.is_paused:
             if line_range == self.play_line_range:
                 self.mc.Play()
                 self.play_button.SetBitmap(self.pause_bitmap)
